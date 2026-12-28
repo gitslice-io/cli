@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"gitslice.io/gitslice/cli/mountd"
+	"gitslice.io/gitslice/contracts/clientversion"
 	"gitslice.io/gitslice/contracts/rpclimits"
 	corev1 "gitslice.io/gitslice/proto/core/v1"
 	"google.golang.org/grpc"
@@ -73,6 +74,22 @@ func (r Runner) activeAccount(ctx context.Context, cfg UserConfig, conn *grpc.Cl
 		return strings.TrimSpace(cfg.ActiveAccount), nil
 	}
 	return "", nil
+}
+
+// personalAccountSlug returns the signed-in subject's personal account slug (the
+// first account from auth status). The account is the user's chosen username and
+// is NOT derivable from the subject id.
+func (r Runner) personalAccountSlug(ctx context.Context, conn *grpc.ClientConn) (string, error) {
+	status, err := corev1.NewAuthServiceClient(conn).GetAuthStatus(ctx, &corev1.GetAuthStatusRequest{})
+	if err != nil {
+		return "", err
+	}
+	// needs_username means no personal account even when Accounts is non-empty:
+	// a claimed agent account is a membership, not the caller's own account.
+	if len(status.Accounts) == 0 || status.NeedsUsername {
+		return "", userError("no_account", "signed-in subject has no personal account yet", "Run gs account choose-username <username> (or choose one in the web app) to create your account.")
+	}
+	return status.Accounts[0], nil
 }
 
 type bearerTokenContextKey struct{}
@@ -147,7 +164,16 @@ func dial(ctx context.Context, addr string) (*grpc.ClientConn, error) {
 // transport-level gRPC keepalive so a black-holed but still-ESTABLISHED socket
 // is torn down within ~Timeout instead of blocking a pending Send/Recv forever.
 func dialAgentStream(ctx context.Context, addr string) (*grpc.ClientConn, error) {
-	return dialStream(ctx, addr)
+	return dialWithOptions(
+		ctx,
+		addr,
+		grpc.WithUserAgent(cliUserAgent(clientversion.KindRunner)),
+		grpc.WithKeepaliveParams(keepalive.ClientParameters{
+			Time:                20 * time.Second,
+			Timeout:             10 * time.Second,
+			PermitWithoutStream: true,
+		}),
+	)
 }
 
 // dialStream is dial for a connection that carries one long call (a daemon's
@@ -183,6 +209,7 @@ func dialLazyReadOnly(addr string, insecureRequested bool) (*grpc.ClientConn, er
 	target, options := dialOptionsWithInterceptors(
 		addr,
 		insecureRequested,
+		clientversion.KindMountd,
 		[]grpc.UnaryClientInterceptor{mountd.ReadOnlyUnaryInterceptor(), retryUnaryInterceptor, traceUnaryInterceptor},
 		[]grpc.StreamClientInterceptor{mountd.ReadOnlyStreamInterceptor(), traceStreamInterceptor},
 	)
@@ -204,7 +231,8 @@ func dialOptions(addr string, insecureRequested bool) (string, []grpc.DialOption
 	return dialOptionsWithInterceptors(
 		addr,
 		insecureRequested,
-		[]grpc.UnaryClientInterceptor{retryUnaryInterceptor, traceUnaryInterceptor},
+		clientversion.KindCLI,
+		[]grpc.UnaryClientInterceptor{retryUnaryInterceptor, deprecationNoticeUnaryInterceptor, traceUnaryInterceptor},
 		[]grpc.StreamClientInterceptor{traceStreamInterceptor},
 	)
 }
@@ -212,6 +240,7 @@ func dialOptions(addr string, insecureRequested bool) (string, []grpc.DialOption
 func dialOptionsWithInterceptors(
 	addr string,
 	insecureRequested bool,
+	clientKind string,
 	unary []grpc.UnaryClientInterceptor,
 	stream []grpc.StreamClientInterceptor,
 ) (string, []grpc.DialOption) {
@@ -227,6 +256,7 @@ func dialOptionsWithInterceptors(
 	}
 	requireBearerTLS := useTLS || (!explicitPlain && !isLoopbackHost(host))
 	options := []grpc.DialOption{
+		grpc.WithUserAgent(cliUserAgent(clientKind)),
 		grpc.WithTransportCredentials(creds),
 		grpc.WithPerRPCCredentials(bearerTokenCreds{requireTLS: requireBearerTLS}),
 		grpc.WithDefaultCallOptions(

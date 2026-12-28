@@ -3,7 +3,7 @@ package cli
 import (
 	"context"
 	"fmt"
-	"gitslice.io/gitslice/contracts/workspace"
+	"gitslice.io/gitslice/cli/internal/workspace"
 	"os"
 	"path/filepath"
 	"strings"
@@ -88,7 +88,7 @@ func TestOverlayAndWalkFindTheSameEdits(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	layer, err := lazyfs.Open(t.TempDir(), manifest, cacheContent{cache: cache}, lazyfs.Options{NoSync: true})
+	layer, err := lazyfs.Open(t.TempDir(), manifest, cacheContent{Cache: cache}, lazyfs.Options{NoSync: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -134,20 +134,20 @@ func TestOverlayAndWalkFindTheSameEdits(t *testing.T) {
 
 	compare := func(name string, against BaseSnapshot) {
 		t.Helper()
-		walked, err := walkEditSource{r: r, ws: ws}.edits(ctx, against, 2)
+		walked, err := walkEditSource{Host: r.worktreeHost(), WS: ws}.Edits(ctx, against, 2)
 		must(err)
-		overlaid, err := overlayEditSource{fs: layer, ws: ws}.edits(ctx, against, 2)
+		overlaid, err := overlayEditSource{FS: layer, WS: ws}.Edits(ctx, against, 2)
 		must(err)
-		if want, got := describeEdits(walked.edits), describeEdits(overlaid.edits); want != got {
+		if want, got := describeEdits(walked.Edits), describeEdits(overlaid.Edits); want != got {
 			t.Fatalf("%s: edits differ\nwalk:\n%s\noverlay:\n%s", name, want, got)
 		}
-		for _, edit := range overlaid.edits {
+		for _, edit := range overlaid.Edits {
 			if edit.Op != "upsert" {
 				continue
 			}
-			got, err := readWorkingFile(overlaid.files[edit.Path], cache)
+			got, err := readWorkingFile(overlaid.Files[edit.Path], cache)
 			must(err)
-			want, err := readWorkingFile(walked.files[edit.Path], cache)
+			want, err := readWorkingFile(walked.Files[edit.Path], cache)
 			if workspace.IsSymlinkMode(edit.Mode) {
 				want, err = []byte(must2(os.Readlink(disk(edit.Path)))), nil
 			}
@@ -156,14 +156,14 @@ func TestOverlayAndWalkFindTheSameEdits(t *testing.T) {
 				t.Fatalf("%s: content of %s: walk %q, overlay %q", name, edit.Path, want, got)
 			}
 		}
-		if strings.Contains(describeEdits(overlaid.edits), "build/out.bin") || strings.Contains(describeEdits(overlaid.edits), "debug.log") {
-			t.Fatalf("%s: ignored files became edits:\n%s", name, describeEdits(overlaid.edits))
+		if strings.Contains(describeEdits(overlaid.Edits), "build/out.bin") || strings.Contains(describeEdits(overlaid.Edits), "debug.log") {
+			t.Fatalf("%s: ignored files became edits:\n%s", name, describeEdits(overlaid.Edits))
 		}
 	}
 	compare("against the base", base)
-	found, err := overlayEditSource{fs: layer, ws: ws}.edits(ctx, base, 2)
+	found, err := overlayEditSource{FS: layer, WS: ws}.Edits(ctx, base, 2)
 	must(err)
-	described := describeEdits(found.edits)
+	described := describeEdits(found.Edits)
 	for _, want := range []string{
 		"upsert /acme/app/main.go 100644",
 		"delete /acme/app/lib/b.go",
@@ -324,7 +324,7 @@ func TestLiveMountEditsAvoidManifestReloadAndFallbackOffline(t *testing.T) {
 	}
 
 	localDir := filepath.Join(r.mountStateDir(id), "local")
-	layer, err := lazyfs.Open(localDir, manifest, cacheContent{cache: cache}, lazyfs.Options{NoSync: true})
+	layer, err := lazyfs.Open(localDir, manifest, cacheContent{Cache: cache}, lazyfs.Options{NoSync: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -386,11 +386,11 @@ func TestLiveMountEditsAvoidManifestReloadAndFallbackOffline(t *testing.T) {
 	if err != nil {
 		t.Fatalf("live editSourceFor without manifest on disk failed: %v", err)
 	}
-	liveFound, err := src.edits(ctx, base, 2)
+	liveFound, err := src.Edits(ctx, base, 2)
 	if err != nil {
 		t.Fatalf("live edits without manifest on disk failed: %v", err)
 	}
-	liveDesc := describeEdits(liveFound.edits)
+	liveDesc := describeEdits(liveFound.Edits)
 	for _, want := range []string{
 		"upsert /acme/app/added.txt 100644",
 		"delete /acme/app/lib/b.go",
@@ -403,19 +403,6 @@ func TestLiveMountEditsAvoidManifestReloadAndFallbackOffline(t *testing.T) {
 	}
 	if strings.Contains(liveDesc, "debug.log") {
 		t.Fatalf("ignored debug.log leaked into live edits:\n%s", liveDesc)
-	}
-
-	// Verify takeCheckpoint (useLayerBase: true) also works without manifest on disk.
-	lw, err := r.currentLazyWorkspace()
-	if err != nil || lw == nil {
-		t.Fatalf("currentLazyWorkspace = %v, %v", lw, err)
-	}
-	cp, created, err := r.takeCheckpoint(ctx, lw, ws, "live checkpoint", false)
-	if err != nil || !created {
-		t.Fatalf("takeCheckpoint without manifest on disk = (%+v, %v, %v)", cp, created, err)
-	}
-	if len(cp.Edits) != 4 {
-		t.Fatalf("checkpoint edits = %d, want 4", len(cp.Edits))
 	}
 
 	// Unmount (stop control socket and close live layer), restore manifest on
@@ -432,18 +419,18 @@ func TestLiveMountEditsAvoidManifestReloadAndFallbackOffline(t *testing.T) {
 	if err != nil {
 		t.Fatalf("offline editSourceFor failed: %v", err)
 	}
-	offlineFound, err := offlineSrc.edits(ctx, base, 2)
+	offlineFound, err := offlineSrc.Edits(ctx, base, 2)
 	if err != nil {
 		t.Fatalf("offline fallback edits failed: %v", err)
 	}
-	if got := describeEdits(offlineFound.edits); got != liveDesc {
+	if got := describeEdits(offlineFound.Edits); got != liveDesc {
 		t.Fatalf("offline fallback edits differ:\nlive:\n%s\noffline:\n%s", liveDesc, got)
 	}
-	for _, edit := range offlineFound.edits {
+	for _, edit := range offlineFound.Edits {
 		if edit.Op != "upsert" {
 			continue
 		}
-		if _, err := readWorkingFile(offlineFound.files[edit.Path], cache); err != nil {
+		if _, err := readWorkingFile(offlineFound.Files[edit.Path], cache); err != nil {
 			t.Fatalf("offline readWorkingFile(%s) failed: %v", edit.Path, err)
 		}
 	}
@@ -453,20 +440,6 @@ func TestLazyReservedGsAndSymlinkConfinement(t *testing.T) {
 	cache, err := clientcache.New(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
-	}
-	manifest, err := lazyfs.NewManifest("commit-1", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// checkpointSnapshot must reject .gs and nested .gs paths.
-	for _, badPath := range []string{"/.gs/config", "/acme/app/.gs/slice.json"} {
-		if _, err := checkpointSnapshot(manifest, checkpointRecord{
-			BaseCommit: "commit-1",
-			Edits:      []checkpointEdit{{Op: "upsert", Path: badPath, Mode: 0o100644}},
-		}); err == nil {
-			t.Fatalf("checkpointSnapshot accepted reserved path %q", badPath)
-		}
 	}
 
 	// readWorkingFile must refuse symlink escape when Mode is a regular file.

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"gitslice.io/gitslice/cli/internal/cmd/auto"
 	corev1 "gitslice.io/gitslice/proto/core/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -44,7 +45,7 @@ func TestCheckProgressWatchStreamsTransitionsAndFailsFastOnRequiredCheck(t *test
 	}
 
 	// Poll 1: queued stays quiet; running and passed print once.
-	err := watch.observe("cs_1234567890", "gitslice/e2e", required, []*corev1.CheckRun{
+	err := watch.Observe("cs_1234567890", "gitslice/e2e", required, []*corev1.CheckRun{
 		{Id: "run_1", CheckName: "gitslice/e2e", Status: "queued"},
 		{Id: "run_2", CheckName: "gitslice/gofmt", Status: "passed"},
 		{Id: "run_3", CheckName: "gitslice/web/build", Status: "running"},
@@ -63,7 +64,7 @@ func TestCheckProgressWatchStreamsTransitionsAndFailsFastOnRequiredCheck(t *test
 
 	// Poll 2: required check web/build fails while e2e is still running -> fail fast!
 	stderr.Reset()
-	err = watch.observe("cs_1234567890", "gitslice/e2e", required, []*corev1.CheckRun{
+	err = watch.Observe("cs_1234567890", "gitslice/e2e", required, []*corev1.CheckRun{
 		{Id: "run_1", CheckName: "gitslice/e2e", Status: "running"},
 		{Id: "run_2", CheckName: "gitslice/gofmt", Status: "passed"},
 		{Id: "run_3", CheckName: "gitslice/web/build", Status: "failed", Summary: "exit 1"},
@@ -164,19 +165,19 @@ func TestPrintChangesetDetailsDeduplicatesSinglePatchsetPaths(t *testing.T) {
 }
 
 func TestResolveCheckCommandArgsAcceptsPositionalAndFlagForms(t *testing.T) {
-	cs, target, err := resolveCheckCommandArgs("", []string{"e2e"}, "usage")
+	cs, target, err := auto.ResolveCheckCommandArgs("", []string{"e2e"}, "usage")
 	if err != nil || cs != "" || target != "e2e" {
 		t.Fatalf("1 arg = (%q, %q, %v)", cs, target, err)
 	}
-	cs, target, err = resolveCheckCommandArgs("3e00809fa1", []string{"e2e"}, "usage")
+	cs, target, err = auto.ResolveCheckCommandArgs("3e00809fa1", []string{"e2e"}, "usage")
 	if err != nil || cs != "3e00809fa1" || target != "e2e" {
 		t.Fatalf("1 arg + flag = (%q, %q, %v)", cs, target, err)
 	}
-	cs, target, err = resolveCheckCommandArgs("", []string{"3e00809fa1", "gitslice/web/build"}, "usage")
+	cs, target, err = auto.ResolveCheckCommandArgs("", []string{"3e00809fa1", "gitslice/web/build"}, "usage")
 	if err != nil || cs != "3e00809fa1" || target != "gitslice/web/build" {
 		t.Fatalf("2 args = (%q, %q, %v)", cs, target, err)
 	}
-	if _, _, err := resolveCheckCommandArgs("3e00809fa1", []string{"3e00809fa1", "e2e"}, "usage"); !isUserErrorCode(err, "invalid_args") {
+	if _, _, err := auto.ResolveCheckCommandArgs("3e00809fa1", []string{"3e00809fa1", "e2e"}, "usage"); !isUserErrorCode(err, "invalid_args") {
 		t.Fatalf("expected invalid_args when both flag and positional cs given, got: %v", err)
 	}
 }

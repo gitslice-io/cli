@@ -15,9 +15,9 @@ func TestRootHelpIncludesWorkflowExamples(t *testing.T) {
 	}
 	for _, want := range []string{
 		"gs auth signup --username nico",
-		"gs fs upload ./notes /nico/notes --recursive",
-		"gs create --message \"update notes\"",
-		"gs submit",
+		"gs fs upload ./notes //nico/notes --recursive",
+		"gs push --message \"update notes\"",
+		"gs land",
 		"HELP TOPICS",
 	} {
 		if !strings.Contains(stdout.String(), want) {

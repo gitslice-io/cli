@@ -7,7 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 
-	"gitslice.io/gitslice/contracts/workspace"
+	"gitslice.io/gitslice/cli/internal/cmd/cache"
+	"gitslice.io/gitslice/cli/internal/workspace"
 )
 
 type (
@@ -145,11 +146,10 @@ func (r Runner) readEnvUserConfig() (UserConfig, bool, error) {
 	if serverAddr == "" {
 		serverAddr = defaultServerAddr()
 	}
-	return UserConfig{
-		ServerAddr: serverAddr,
-		Token:      token,
-		Aliases:    cfg.Aliases,
-	}, true, nil
+	cfg.ServerAddr = serverAddr
+	cfg.Token = token
+	cfg.SubjectID = ""
+	return cfg, true, nil
 }
 
 func (r Runner) readUserConfig() (UserConfig, error) {
@@ -202,7 +202,7 @@ func (r Runner) readWorkspaceConfig() (WorkspaceConfig, error) {
 	}
 	if err := readJSONFile(filepath.Join(root, ".gs", "slice.json"), &cfg); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return cfg, userError("not_in_workspace", "not in a gitslice workspace", "Run gs init <slice|account:slice>.")
+			return cfg, userError("not_in_workspace", "not in a gitslice workspace", "Run gs init <slice|account/slice>.")
 		}
 		return cfg, err
 	}
@@ -298,7 +298,7 @@ func (r Runner) writeWorkspaceConflictState(state WorkspaceConflictState) error 
 		return err
 	}
 	if len(state.Conflicts) > 0 {
-		r.pinConflictContent(path)
+		cache.PinConflictContent(r.asApp(), path)
 	}
 	return nil
 }
@@ -316,6 +316,17 @@ func (r Runner) clearWorkspaceConflictState() error {
 }
 
 func (r Runner) userConfigPath() string {
+	for _, key := range []string{"GS_CONFIG_DIR", "GITSLICE_CONFIG_DIR"} {
+		var dir string
+		if r.Home != "" {
+			dir = strings.TrimSpace(r.Env[key])
+		} else {
+			dir = strings.TrimSpace(r.Getenv(key))
+		}
+		if dir != "" {
+			return filepath.Join(dir, "config.json")
+		}
+	}
 	return filepath.Join(r.homeDir(), ".gitslice", "config.json")
 }
 

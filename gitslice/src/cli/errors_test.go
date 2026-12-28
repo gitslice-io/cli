@@ -7,8 +7,10 @@ import (
 	"strings"
 	"testing"
 
-	"gitslice.io/gitslice/cli/cmd/account"
-	"gitslice.io/gitslice/cli/cmd/secret"
+	"gitslice.io/gitslice/cli/internal/cmd/account"
+	"gitslice.io/gitslice/cli/internal/cmd/auto"
+	"gitslice.io/gitslice/cli/internal/cmd/group"
+	"gitslice.io/gitslice/cli/internal/cmd/secret"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -118,7 +120,7 @@ func TestTriggerErrorPreservesUnavailableAndMapsUnimplemented(t *testing.T) {
 		attempts: 3,
 		err:      status.Error(codes.Unavailable, "connection reset by peer"),
 	}
-	enhancedDrop := r.enhanceCommandError(automationError(dropped))
+	enhancedDrop := r.enhanceCommandError(auto.WrapError(dropped))
 	var dropCmd commandError
 	if !errors.As(enhancedDrop, &dropCmd) {
 		t.Fatalf("expected commandError for dropped trigger RPC, got %T: %v", enhancedDrop, enhancedDrop)
@@ -127,13 +129,13 @@ func TestTriggerErrorPreservesUnavailableAndMapsUnimplemented(t *testing.T) {
 		t.Fatalf("trigger Unavailable mapped to %+v, want server_unavailable (retriable=true)", dropCmd)
 	}
 
-	rawUnavailable := r.enhanceCommandError(automationError(status.Error(codes.Unavailable, "transport closing")))
+	rawUnavailable := r.enhanceCommandError(auto.WrapError(status.Error(codes.Unavailable, "transport closing")))
 	if !errors.As(rawUnavailable, &dropCmd) || dropCmd.Code != "server_unavailable" || !dropCmd.Retriable {
 		t.Fatalf("raw trigger Unavailable mapped to %+v, want server_unavailable (retriable=true)", dropCmd)
 	}
 
 	// Unimplemented still maps to unsupported with trigger-specific message.
-	unimpl := r.enhanceCommandError(automationError(status.Error(codes.Unimplemented, "unknown service")))
+	unimpl := r.enhanceCommandError(auto.WrapError(status.Error(codes.Unimplemented, "unknown service")))
 	var unimplCmd commandError
 	if !errors.As(unimpl, &unimplCmd) || unimplCmd.Code != "unsupported" || unimplCmd.Message != "this server does not run automations" || unimplCmd.Hint != "Upgrade the server." {
 		t.Fatalf("trigger Unimplemented = %+v", unimplCmd)
@@ -154,7 +156,7 @@ func TestDomainErrorHintOverridesAndMCPSharing(t *testing.T) {
 		t.Fatalf("account ResourceExhausted = %+v", cmdErr)
 	}
 
-	grpExists := r.enhanceCommandError(groupError(status.Error(codes.AlreadyExists, "group exists")))
+	grpExists := r.enhanceCommandError(group.WrapError(status.Error(codes.AlreadyExists, "group exists")))
 	if !errors.As(grpExists, &cmdErr) || cmdErr.Code != "already_exists" || cmdErr.Hint != "Pick another group name." {
 		t.Fatalf("group AlreadyExists = %+v", cmdErr)
 	}

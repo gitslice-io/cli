@@ -8,19 +8,17 @@ import (
 	"os"
 	"runtime"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"gitslice.io/gitslice/client/fusefs"
 	"gitslice.io/gitslice/client/lazyfs"
+	"gitslice.io/gitslice/client/mountfs"
 	"gitslice.io/gitslice/client/nfsfs"
 )
 
-type mountStats struct {
-	Opens     int64
-	Fetches   int64
-	Errors    int64
-	LastError string
-}
+type mountStats = mountfs.Stats
 
 // mountedFS abstracts a live mount backend (FUSE or local NFSv3 loopback)
 // served by AttachedWorkspace.
@@ -50,13 +48,7 @@ func (a *fuseMountedAdapter) Stats() mountStats {
 	if a == nil || a.m == nil {
 		return mountStats{}
 	}
-	st := a.m.Stats()
-	return mountStats{
-		Opens:     st.Opens,
-		Fetches:   st.Fetches,
-		Errors:    st.Errors,
-		LastError: st.LastError,
-	}
+	return a.m.Stats()
 }
 
 func (a *fuseMountedAdapter) Invalidate(p string) {
@@ -187,13 +179,7 @@ func (a *nfsMountedAdapter) Stats() mountStats {
 	if a == nil || a.m == nil {
 		return mountStats{}
 	}
-	st := a.m.Stats()
-	return mountStats{
-		Opens:     st.Opens,
-		Fetches:   st.Fetches,
-		Errors:    st.Errors,
-		LastError: st.LastError,
-	}
+	return a.m.Stats()
 }
 
 func (a *nfsMountedAdapter) Invalidate(p string) {
@@ -221,7 +207,24 @@ func (a *nfsMountedAdapter) Wait() {
 	}
 }
 
-var _ mountedFS = (*nfsMountedAdapter)(nil)
+func (a *nfsMountedAdapter) ActiveInodes() int {
+	if a == nil || a.m == nil {
+		return 0
+	}
+	return a.m.ActiveInodes()
+}
+
+func (a *nfsMountedAdapter) PruneInodes(maxInodes int) int {
+	if a == nil || a.m == nil {
+		return 0
+	}
+	return a.m.PruneInodes(maxInodes)
+}
+
+var (
+	_ mountedFS   = (*nfsMountedAdapter)(nil)
+	_ inodePruner = (*nfsMountedAdapter)(nil)
+)
 
 // defaultContextPID extracts the caller PID from fusefs (or mountd fallback)
 // contexts so per-PID read-ahead and process access attribution work out of the box.
@@ -230,6 +233,21 @@ func defaultContextPID(ctx context.Context) uint32 {
 		return pid
 	}
 	return CallerPID(ctx)
+}
+
+// Cache nfsfs.Available() once per daemon so attaching multiple macOS
+// workspaces does not repeat a full mount/unmount loopback probe every time.
+var (
+	nfsAvailableOnce   sync.Once
+	nfsAvailableCached bool
+	nfsAvailableProbe  = nfsfs.Available
+)
+
+func defaultNFSAvailable() bool {
+	nfsAvailableOnce.Do(func() {
+		nfsAvailableCached = nfsAvailableProbe()
+	})
+	return nfsAvailableCached
 }
 
 // Hooks for deterministic backend-selection unit tests.
@@ -252,7 +270,7 @@ var (
 		_, err := os.Stat("/Library/Filesystems/macfuse.fs")
 		return err == nil
 	}
-	nfsAvailableFunc = nfsfs.Available
+	nfsAvailableFunc = defaultNFSAvailable
 	mountGOOS        = func() string { return runtime.GOOS }
 )
 
@@ -264,8 +282,8 @@ func resolveRequestedBackend(rec Record) (string, error) {
 	return NormalizeMountBackend(raw)
 }
 
-func fuseOptionsForRecord(rec Record, gsDir string, debug bool) fusefs.Options {
-	return fusefs.Options{
+func baseMountOptions(rec Record, gsDir string, debug bool) mountfs.Options {
+	return mountfs.Options{
 		FsName:   "gitslice:" + rec.Account + "/" + rec.Slice,
 		UID:      uint32(os.Getuid()),
 		GID:      uint32(os.Getgid()),
@@ -275,14 +293,27 @@ func fuseOptionsForRecord(rec Record, gsDir string, debug bool) fusefs.Options {
 	}
 }
 
+func fuseOptionsForRecord(rec Record, gsDir string, debug bool) fusefs.Options {
+	base := baseMountOptions(rec, gsDir, debug)
+	return fusefs.Options{
+		FsName:   base.FsName,
+		UID:      base.UID,
+		GID:      base.GID,
+		Debug:    base.Debug,
+		ReadOnly: base.ReadOnly,
+		GsDir:    base.GsDir,
+	}
+}
+
 func nfsOptionsForRecord(rec Record, gsDir string, debug bool) nfsfs.Options {
+	base := baseMountOptions(rec, gsDir, debug)
 	return nfsfs.Options{
-		FsName:   "gitslice:" + rec.Account + "/" + rec.Slice,
-		UID:      uint32(os.Getuid()),
-		GID:      uint32(os.Getgid()),
-		Debug:    debug,
-		ReadOnly: rec.ReadOnly,
-		GsDir:    gsDir,
+		FsName:   base.FsName,
+		UID:      base.UID,
+		GID:      base.GID,
+		Debug:    base.Debug,
+		ReadOnly: base.ReadOnly,
+		GsDir:    base.GsDir,
 	}
 }
 
@@ -352,8 +383,36 @@ func wrapFUSEMountError(dir, goos string, err error) error {
 	if errors.Is(err, fusefs.ErrMountTimeout) {
 		return NewError("mount_timeout", "mounting "+dir+" did not finish in "+fusefs.DefaultMountTimeout.String(), MountTimeoutHint(goos))
 	}
+	if goos == "linux" && isLinuxFUSEUnavailableError(err) {
+		hint := "Lazy mounts require /dev/fuse and FUSE privileges (fusermount3 from package fuse3), which are often unavailable inside containers or sandboxes. Use an eager checkout instead: run `gs init <slice> [dir]` without `--lazy` (or pass `--eager` for large slices)."
+		return NewError("mount_failed", "cannot mount "+dir+": "+err.Error(), hint)
+	}
 	hint := "gs mount needs FUSE: on Linux /dev/fuse and fusermount3 (package fuse3), on macOS local NFSv3 (default) or macFUSE (--backend fuse). Without it, use gs init."
 	return NewError("mount_failed", "cannot mount "+dir+": "+err.Error(), hint)
+}
+
+func isLinuxFUSEUnavailableError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, syscall.EPERM) ||
+		errors.Is(err, syscall.EACCES) ||
+		errors.Is(err, os.ErrPermission) ||
+		errors.Is(err, os.ErrNotExist) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	for _, needle := range []string{
+		"operation not permitted",
+		"permission denied",
+		"no such file or directory",
+		"fusermount",
+	} {
+		if strings.Contains(msg, needle) {
+			return true
+		}
+	}
+	return false
 }
 
 func wrapNFSMountError(dir string, err error) error {

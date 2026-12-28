@@ -142,16 +142,18 @@ Commands may print additional structured error details on stderr when --json,
 		Summary: "Account-rooted path rules",
 		Body: `Paths
 
-Server paths are canonical account-rooted paths:
+Server paths are canonical account-rooted depot paths starting with //:
 
-  /nic/notes/readme.md
-  /acme/payment/app.go
+  //nic/notes/readme.md
+  //acme/payment/app.go
+
+Legacy single-slash /account/path forms are still accepted on CLI input.
 
 gs fs commands always require absolute server paths and are scoped to the
-signed-in user's home slice. For user nic, mutations must stay under /nic.
+signed-in user's home slice. For user nic, mutations must stay under //nic.
 
 Workspaces materialize canonical account-rooted paths below the workspace root.
-A server file at /nic/hello/readme.md appears locally as:
+A server file at //nic/hello/readme.md appears locally as:
 
   nic/hello/readme.md
 
@@ -177,12 +179,12 @@ The reserved home slice is created by signup:
 
   nic/home
 
-The home slice covers the account root /nic, not /nic/home. Custom personal
+The home slice covers the account root //nic, not //nic/home. Custom personal
 slices use other slugs and must cover existing paths under the same account,
 for example:
 
-  nic/dotfiles -> /nic/dotfiles
-  nic/tools    -> /nic/tools
+  nic/dotfiles -> //nic/dotfiles
+  nic/tools    -> //nic/tools
 
 Workspaces bind to exactly one slice. Changesets created from a workspace use
 that bound slice as the authoring slice.
@@ -190,42 +192,54 @@ that bound slice as the authoring slice.
 	},
 	{
 		Name:    "automations",
-		Summary: "Run HTTP hooks, JS workers, bash containers, or checks on folder events or manually",
-		Body: `Automations
+		Summary: "Run HTTP hooks, JS workers, bash containers, or checks on folder events, schedules, or manually",
+		Body: `Automations & Workflows
 
-An automation lives in <folder>/.gitslice/automations.yaml and runs on events
-affecting that folder and below (push, tag.created, changeset.*,
-check_run.completed) or manually (on: [manual]) with typed inputs and
-folder-scoped secrets. Its action is:
+Automations, workflows, and CI checks live in:
+  - <folder>/.gitslice/config.yaml              (unified checks, automations, defaults, services)
+  - <folder>/.gitslice/workflows/<name>.yaml    (standalone self-contained workflow; filename stem = ID,
+                                                 optional display_name, no implicit .gitslice/Dockerfile inheritance)
+  - <folder>/.gitslice/automations/*.yaml       (legacy split automation files)
+
+They run on folder events (push, tag.created, changeset.*, check_run.completed),
+cron schedules (on: [schedule]), inbound webhooks, or manually (on: [manual])
+with typed inputs and folder-scoped secrets. Their action is:
   - http:   signed HTTP POST of the event payload
   - worker: JavaScript ES module under .gitslice/ on Cloudflare Dynamic Workers
   - bash:   shell command or script in a hosted Cloudflare Container or on self-hosted
             runners (with image/build, services, cache, and required: true for CI)
   - uses:   calls a standalone reusable template (<folder>/<name>.yaml) with typed inputs & secret bindings
   - steps:  runs a sequential multi-step pipeline with step outputs & conditions
+  - agent:  local BYOA coding agent executed on an opted-in self-hosted runner
+
+Standalone workflow example (<folder>/.gitslice/workflows/deploy-staging.yaml):
+
+  version: 1
+  display_name: Deploy Staging
+  description: Deploy billing service to staging
+  on: [manual]
+  manual:
+    roles: [admin, writer]                   # or [admin]
+    require_human: true                      # block agent accounts
+    confirm: "Deploy billing to staging?"
+  inputs:
+    version: { type: string, required: true }
+    region:  { type: choice, options: [us-central1, europe-west1], default: us-central1 }
+  secrets: [CLOUDFLARE_API_TOKEN]
+  network: [api.cloudflare.com]              # http-gate: sealed secrets unwrapped at egress
+  action:
+    bash:
+      runtime: cloud                         # base | node | python | go | cloud
+      size: basic                            # lite | basic | standard-1 | standard-2
+      checkout: folder                       # none | folder | account
+      run: |
+        curl -fsS -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+          https://api.cloudflare.com/client/v4/user/tokens/verify
+
+Unified config example (<folder>/.gitslice/config.yaml):
 
   version: 1
   automations:
-    deploy-staging:
-      description: Deploy billing service to staging
-      on: [manual]
-      manual:
-        roles: [admin, writer]               # or [admin]
-        require_human: true                  # block agent accounts
-        confirm: "Deploy billing to staging?"
-      inputs:
-        version: { type: string, required: true }
-        region:  { type: choice, options: [us-central1, europe-west1], default: us-central1 }
-      secrets: [CLOUDFLARE_API_TOKEN]
-      network: [api.cloudflare.com]          # http-gate: sealed secrets unwrapped at egress
-      action:
-        bash:
-          runtime: cloud                     # base | node | python | go | cloud
-          size: basic                        # lite | basic | standard-1 | standard-2
-          checkout: folder                   # none | folder | account
-          run: |
-            curl -fsS -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
-              https://api.cloudflare.com/client/v4/user/tokens/verify
     notify:
       on: [push]
       refs: [main]
@@ -235,15 +249,23 @@ folder-scoped secrets. Its action is:
           url: https://hooks.example.com/x?t=${{ secrets.HOOK_TOKEN }}
           sign: HOOK_TOKEN                   # X-Gitslice-Signature-256
 
-  gs auto ls [folder]                        # automations applying at a folder
+Commands (gs workflow / gs workflows are aliases for gs auto):
+  gs auto ls [folder]                        # folder definitions (or account catalog outside a workspace)
+  gs auto ls --all [--account <acct>]        # full account workflow catalog
+  gs auto ls --on <trigger> [--scheduled|--manual|--checks] [--slice <acct/slice>] [--search <text>]
   gs auto inspect <uses-ref>                 # inspect a reusable automation template
-  gs auto runs --changeset <id>              # runs of a changeset (or --automation, --account)
-  gs auto show <run-id>                      # show a run (and child steps for pipelines)
+  gs auto runs [--changeset <id>] [--automation <id>] [--folder <path>] [--status <status>] [--event <kind>]
+  gs auto show <run-id>                      # show an automation or check run (and child steps)
   gs auto logs <run-id> [--follow] [--tail n] [--grep pat]
-  gs auto run <id> [-i k=v]... [--yes] [-f]  # invoke a manual automation
-  gs auto rerun <run-id> | --failed          # rerun one run or all failed runs on a changeset
+  gs auto watch [changeset|run-id]           # watch CI checks, post-merge deploys, or a specific run via server push
+  gs auto run <id> [-i k=v]... [--yes] [-f]  # invoke a manual workflow (suggests close IDs if not found)
+  gs auto rerun [--changeset <id>] <check|run-id> | --failed [--reland [--wait]]  # rerun & optionally reland
   gs auto allow [changeset]                  # allow folder secrets on a draft patchset
+  gs auto grant-slice <id> --slice <acct/sl> # approve a cross-folder slice binding (account admin)
+  gs auto revoke-slice <id> [--slice <sl>]   # revoke a cross-folder slice binding grant (account admin)
+  gs auto slice-grants [--account <acct>]    # list cross-folder slice binding grants
   gs auto cancel <run-id>
+  gs auto validate [path...]                 # validate .gitslice/config.yaml, .gitslice/workflows/*.yaml, and .gitslice/automations/*.yaml
 
 Reusable templates & pipelines
   Any folder outside .gitslice/ can publish reusable templates as standalone YAML
@@ -273,20 +295,20 @@ $GITSLICE_SECRETS_DIR/<NAME> (/run/secrets). See https://gitslice.io/doc/automat
 A secret is a value Gitslice keeps encrypted and passes to automations as an
 environment variable named after it. It belongs to an account and applies to
 folders of the account and everything below them. An automation gets the secrets
-it declares that apply at the folder of the automations.yaml that defines it,
+it declares that apply at the folder of the .gitslice/config.yaml that defines it,
 whichever slice's change runs it. The account's owners and admins manage secrets
 with gs secret or on the account's Secrets page in the web app. No page shows a
 value; only owners and admins can read one back with gs secret env (see Local env files).
 
-  printf %s "$TOKEN" | gs secret create DEPLOY_TOKEN --path /acme/api --path /acme/worker
-  printf %s "$TOKEN" | gs secret create NPM_TOKEN --path /acme
+  printf %s "$TOKEN" | gs secret create DEPLOY_TOKEN --path //acme/api --path //acme/worker
+  printf %s "$TOKEN" | gs secret create NPM_TOKEN --path //acme
   printf %s "$TOKEN" | gs secret create WEB_TOKEN --slice web
   gs secret ls [--account acme]
-  gs secret update <secret-id> --add-path /acme/web
+  gs secret update <secret-id> --add-path //acme/web
   printf %s "$NEW" | gs secret update <secret-id> --value
   gs secret rm <secret-id>
 
---path takes an absolute folder; /acme is the whole account. --slice is short
+--path takes an absolute folder; //acme is the whole account. --slice is short
 for the folders the slice includes. In a terminal, leave out the pipe and type
 the value; it is not echoed.
 
@@ -297,14 +319,14 @@ Local env files
   gs secret env gitslice/gitslice/env.prod.template -o .env.prod
 
   In a workspace the template's folder is found from where it sits; elsewhere
-  pass --path /account/folder. The file is written with mode 600, values are
+  pass --path //account/folder. The file is written with mode 600, values are
   never printed to a terminal, and the server logs who read which names.
   Nobody else can read a value.
 
 Folders and precedence
   A folder has at most one secret of each name. Where several secrets of one
-  name apply, the one on the closest folder wins: DEPLOY_TOKEN on /acme/web
-  overrides DEPLOY_TOKEN on /acme for checks under /acme/web.
+  name apply, the one on the closest folder wins: DEPLOY_TOKEN on //acme/web
+  overrides DEPLOY_TOKEN on //acme for checks under //acme/web.
 
   gs slice secret set/rm/ls work on one slice's folders. set changes a secret
   that only those folders have, or creates one there; rm takes the slice's

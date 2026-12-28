@@ -11,6 +11,7 @@ import (
 	"sync"
 	"testing"
 
+	"gitslice.io/gitslice/cli/internal/cmd/search"
 	corev1 "gitslice.io/gitslice/proto/core/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -278,11 +279,11 @@ func TestCheckRerunFailedRetriesAllAndReportsSkipped(t *testing.T) {
 func TestCheckProgressWatchWaitAllMode(t *testing.T) {
 	var out bytes.Buffer
 	w := newCheckProgressWatch(&out)
-	w.waitAll = true
+	w.WaitAll = true
 	required := map[string]bool{"test": true, "web/build": true}
 
 	// Poll 1: test failed, web/build still running -> waitAll must NOT return an error yet.
-	err := w.observe("cs_abc12345670000", "test", required, []*corev1.CheckRun{
+	err := w.Observe("cs_abc12345670000", "test", required, []*corev1.CheckRun{
 		{Id: "run_1", CheckName: "test", Status: "failed"},
 		{Id: "run_2", CheckName: "web/build", Status: "running"},
 	})
@@ -291,7 +292,7 @@ func TestCheckProgressWatchWaitAllMode(t *testing.T) {
 	}
 
 	// Poll 2: web/build also fails -> waitAll now reports both failures with --failed hint.
-	err = w.observe("cs_abc12345670000", "test", required, []*corev1.CheckRun{
+	err = w.Observe("cs_abc12345670000", "test", required, []*corev1.CheckRun{
 		{Id: "run_1", CheckName: "test", Status: "failed"},
 		{Id: "run_2", CheckName: "web/build", Status: "failed"},
 	})
@@ -301,8 +302,8 @@ func TestCheckProgressWatchWaitAllMode(t *testing.T) {
 	if !strings.Contains(err.Error(), "2 required checks failed") || !strings.Contains(err.Error(), "gs auto rerun --changeset abc1234567 --failed") {
 		t.Fatalf("unexpected multi-failure error: %v", err)
 	}
-	if len(w.failedRuns) != 2 {
-		t.Fatalf("failedRuns = %d, want 2", len(w.failedRuns))
+	if len(w.FailedRuns) != 2 {
+		t.Fatalf("failedRuns = %d, want 2", len(w.FailedRuns))
 	}
 }
 
@@ -376,11 +377,11 @@ func TestSearchCommandDefaultsToWorkspaceSliceAndSupportsFlags(t *testing.T) {
 	if srv.lastSearchReq.GetSlice() != nil || srv.lastSearchReq.GetAccount() != "" || !srv.lastSearchReq.GetRegex() {
 		t.Fatalf("expected global regex request, got %+v", srv.lastSearchReq)
 	}
-	var parsed searchCodeOutput
+	var parsed search.Output
 	if err := json.Unmarshal(stdout.Bytes(), &parsed); err != nil {
 		t.Fatalf("invalid search JSON output: %v\n%s", err, stdout.String())
 	}
-	if len(parsed.Matches) != 1 || parsed.Matches[0].Slice != "gitslice:gitslice" {
+	if len(parsed.Matches) != 1 || parsed.Matches[0].Slice != "gitslice/gitslice" {
 		t.Fatalf("unexpected JSON search output: %+v", parsed)
 	}
 }

@@ -512,6 +512,19 @@ func (f *fakeCaptureCreateStackServer) UpdateChangeset(_ context.Context, req *c
 	return ps, nil
 }
 
+func (f *fakeCaptureCreateStackServer) UpdateChangesetInfo(_ context.Context, req *corev1.UpdateChangesetInfoRequest) (*corev1.Changeset, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	cs, ok := f.changesets[req.GetChangesetId()]
+	if !ok {
+		return nil, status.Error(codes.NotFound, "not found")
+	}
+	if req.Title != nil {
+		cs.Title = *req.Title
+	}
+	return cs, nil
+}
+
 func (f *fakeCaptureCreateStackServer) GetBlobStatus(_ context.Context, _ *corev1.GetBlobStatusRequest) (*corev1.GetBlobStatusResponse, error) {
 	return &corev1.GetBlobStatusResponse{}, nil
 }
@@ -593,7 +606,7 @@ func TestChangesetCaptureAndCreateActiveStackIDCompatibility(t *testing.T) {
 	if err := os.WriteFile(createFile, []byte("package payment\nconst S = 1\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := rCreate.runChangesetCreate(context.Background(), commandOptions{Format: "text"}, "standalone", emptyChangesetOptions{}, reviewOptions{yes: true}); err != nil {
+	if err := rCreate.runChangesetCreate(context.Background(), commandOptions{Format: "text"}, "standalone", emptyChangesetOptions{}, reviewOptions{Yes: true}); err != nil {
 		t.Fatalf("runChangesetCreate failed: %v", err)
 	}
 	st, err = rCreate.readWorkspaceState()
@@ -609,11 +622,22 @@ func TestChangesetCaptureAndCreateActiveStackIDCompatibility(t *testing.T) {
 	if err := rCreate.runStackModify(context.Background(), commandOptions{Format: "text"}, "", true, false); err != nil {
 		t.Fatalf("gs modify after gs cs create failed: %v", err)
 	}
+	if err := os.WriteFile(createFile, []byte("package payment\nconst S = 3\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var retitleOut bytes.Buffer
+	rCreate.Stdout = &retitleOut
+	if err := rCreate.runStackModify(context.Background(), commandOptions{Format: "text"}, "renamed standalone", true, false); err != nil {
+		t.Fatalf("gs modify -m after gs cs create failed: %v", err)
+	}
+	if !strings.Contains(retitleOut.String(), "retitled: standalone -> renamed standalone") {
+		t.Fatalf("expected retitled notice in gs modify -m output, got %q", retitleOut.String())
+	}
 	// Mark standalone changeset submitted on server; gs create must now start a fresh stack.
 	srv.mu.Lock()
 	srv.changesets[st.CurrentChangesetID].Status = "submitted"
 	srv.mu.Unlock()
-	if err := rCreate.runStackCreate(context.Background(), commandOptions{Format: "text"}, "follow-up", "", "", false, false, true, createSubmitOptions{}, emptyChangesetOptions{}, reviewOptions{yes: true}); err != nil {
+	if err := rCreate.runStackCreate(context.Background(), commandOptions{Format: "text"}, "follow-up", "", "", false, false, true, createSubmitOptions{}, emptyChangesetOptions{}, reviewOptions{Yes: true}); err != nil {
 		t.Fatalf("gs create after submitted gs cs create failed: %v", err)
 	}
 	st, err = rCreate.readWorkspaceState()
@@ -736,55 +760,6 @@ func TestWorkspaceSyncReconcilesLandedAndRevertedStackFiles(t *testing.T) {
 	}
 	if dirty := changedPathsFromSnapshot(after.Snapshot, current); len(dirty) != 0 {
 		t.Fatalf("expected clean workspace after landed+reverted sync, got dirty paths: %v", dirty)
-	}
-}
-
-// Item 6a: Checkpoint allocation uses O_CREATE|O_EXCL retry loop so concurrent writes never clobber.
-func TestWriteExclusiveCheckpointFileConcurrentAllocations(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "checkpoints")
-	const n = 20
-	var wg sync.WaitGroup
-	errs := make(chan error, n)
-	numbers := make(chan int, n)
-	for i := 0; i < n; i++ {
-		i := i
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			cp := checkpointRecord{
-				CreatedAt:  "2026-11-29T00:00:00Z",
-				Message:    fmt.Sprintf("cp-%d", i),
-				BaseCommit: "cmt_1",
-			}
-			if err := writeExclusiveCheckpointFile(dir, 1, &cp); err != nil {
-				errs <- err
-				return
-			}
-			numbers <- cp.Number
-		}()
-	}
-	wg.Wait()
-	close(errs)
-	close(numbers)
-	for err := range errs {
-		t.Fatalf("concurrent writeExclusiveCheckpointFile failed: %v", err)
-	}
-	seen := map[int]bool{}
-	for num := range numbers {
-		if seen[num] {
-			t.Fatalf("duplicate checkpoint number allocated: %d", num)
-		}
-		seen[num] = true
-	}
-	if len(seen) != n {
-		t.Fatalf("allocated %d unique numbers, want %d", len(seen), n)
-	}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(entries) != n {
-		t.Fatalf("found %d checkpoint files, want %d", len(entries), n)
 	}
 }
 

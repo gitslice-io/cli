@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path"
@@ -44,6 +45,11 @@ const (
 // and never detached.
 var outputWaitDelay = 30 * time.Second
 
+// podmanCancelGrace gives rootless Podman time to release libpod BoltDB and
+// SHM/file locks on SIGTERM before escalating to SIGKILL on cancellation or
+// timeout.
+var podmanCancelGrace = 5 * time.Second
+
 type Result struct {
 	Status   string
 	ExitCode int32
@@ -52,10 +58,39 @@ type Result struct {
 	SetupMs  int64
 	Cached   bool
 	RunMs    int64
+	// CacheHits and CacheMisses count how many declared container cache
+	// directories started warm (non-empty) vs cold (empty) before execution.
+	CacheHits   int32
+	CacheMisses int32
+	// Runtime is "container" when executed inside a container image or "host"
+	// when executed directly on the host shell.
+	Runtime string
+	// DockerfileHash is "sha256:<hex>" of the Dockerfile used when the check
+	// built a container image from spec.Build.
+	DockerfileHash string
 	// Unrunnable is set when this machine cannot run the check at all (it
 	// needs a container runtime and has none), as opposed to the check
 	// failing. Such a result says nothing about the change.
 	Unrunnable bool
+}
+
+type liveOutputKey struct{}
+
+// WithLiveOutput returns a context that tees a check's combined stdout and
+// stderr to w in real time while still capturing the bounded log into Result.
+func WithLiveOutput(ctx context.Context, w io.Writer) context.Context {
+	if w == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, liveOutputKey{}, w)
+}
+
+func liveOutputWriter(ctx context.Context) io.Writer {
+	if ctx == nil {
+		return nil
+	}
+	w, _ := ctx.Value(liveOutputKey{}).(io.Writer)
+	return w
 }
 
 // Run executes one resolved check against workspaceRoot.
@@ -104,18 +139,24 @@ func runHost(ctx context.Context, workspaceRoot string, spec checks.CheckSpec, t
 	}
 	cmd.Dir = dir
 	cmd.Env = env
-	return runCommand(ctx, cmd, timeout, nil)
+	res, err := runCommand(ctx, cmd, timeout, nil)
+	res.Runtime = "host"
+	return res, err
 }
 
 // containerRun is what a check's container needs beyond its spec.
 type containerRun struct {
 	user           []string          // --user / --userns arguments
 	rootless       bool              // true when running under a rootless container runtime
+	podmanCNI      bool              // true for legacy Podman 3.x / CNI rootless runtime
+	appleContainer bool              // true when running under Apple's native macOS `container` CLI
 	home           bool              // give the check a HOME it can write
 	envFile        string            // 0600 temporary --env-file path, if any
 	network        string            // the run's services network, if any
 	hosts          []string          // names that resolve to 127.0.0.1 (services, on the host network)
+	hostsFile      string            // host temp file bind-mounted to /etc/hosts:ro when --add-host is disallowed (Podman CNI shared netns)
 	cacheDirs      map[string]string // container cache path -> host folder
+	inlinedCaches  map[string]bool   // /workspace/... caches staged directly inside root (no separate -v mount)
 	workspaceTmpfs string            // --tmpfs spec when staging /workspace inside the container
 }
 
@@ -156,9 +197,11 @@ func runContainer(ctx context.Context, workspaceRoot string, spec checks.CheckSp
 	var setupMs int64
 	cached := false
 	image := spec.Image
+	dockerfileHash := ""
 	if spec.Build != nil {
 		built, err := resolveBuiltImage(root, spec.Scope, spec.Build)
 		if err != nil {
+			emitLiveText(ctx, err.Error())
 			return Result{
 				Status:   "errored",
 				ExitCode: -1,
@@ -171,10 +214,13 @@ func runContainer(ctx context.Context, workspaceRoot string, spec checks.CheckSp
 			return Result{}, err
 		}
 		if result != nil {
+			emitLiveText(ctx, result.Log)
 			return *result, nil
 		}
 		image, setupMs, cached = built.Tag, buildMs, buildCached
+		dockerfileHash = built.DockerfileHash
 		notes = append(notes, note)
+		emitLiveNote(ctx, note)
 	}
 	if image == "" {
 		return Result{
@@ -190,6 +236,7 @@ func runContainer(ctx context.Context, workspaceRoot string, spec checks.CheckSp
 		}
 		if result != nil {
 			result.SetupMs += setupMs
+			emitLiveText(ctx, result.Log)
 			return *result, nil
 		}
 		image = preparedImage
@@ -198,7 +245,7 @@ func runContainer(ctx context.Context, workspaceRoot string, spec checks.CheckSp
 		cached = preparedCached && (cached || spec.Build == nil)
 	}
 
-	run := containerRun{user: userArgs(rt), rootless: rt.Rootless}
+	run := containerRun{user: userArgs(rt), rootless: rt.Rootless, podmanCNI: rt.PodmanCNI, appleContainer: rt.IsAppleContainer()}
 	run.home = needsHome(ctx, rt, image)
 	cachePaths, err := normalizedContainerCachePaths(spec.Cache)
 	if err != nil {
@@ -207,8 +254,34 @@ func runContainer(ctx context.Context, workspaceRoot string, spec checks.CheckSp
 	if run.cacheDirs, err = checkCacheDirs(spec); err != nil {
 		return Result{}, err
 	}
-	if len(spec.CapturePaths) == 0 {
+	var cacheHits, cacheMisses int32
+	for _, cachePath := range cachePaths {
+		if hostDir, ok := run.cacheDirs[cachePath]; ok && hostDir != "" {
+			if dirHasEntries(hostDir) {
+				cacheHits++
+			} else {
+				cacheMisses++
+			}
+		}
+	}
+	if len(spec.CapturePaths) == 0 && !hasWarmCachePaths(ctx) {
 		run.workspaceTmpfs = workspaceStageTmpfs(rt, cachePaths)
+	}
+	if run.workspaceTmpfs == "" && root != "" {
+		inlined, restoreCaches := stageInlineWorkspaceCaches(root, cachePaths, run.cacheDirs)
+		defer restoreCaches()
+		run.inlinedCaches = inlined
+		// Pre-create host mountpoint directories for any remaining bind-mounted
+		// caches nested under /workspace/... so rootful Docker does not create
+		// root-owned stub directories inside the non-root runner's temp workspace.
+		for _, cachePath := range cachePaths {
+			if run.inlinedCaches[cachePath] {
+				continue
+			}
+			if rel, ok := strings.CutPrefix(cachePath, containerWorkspacePath+"/"); ok && rel != "" {
+				_ = os.MkdirAll(filepath.Join(root, filepath.FromSlash(rel)), 0o755)
+			}
+		}
 	}
 	if len(spec.Services) > 0 {
 		services, note, result, err := startServices(ctx, rt, spec)
@@ -217,13 +290,23 @@ func runContainer(ctx context.Context, workspaceRoot string, spec checks.CheckSp
 		}
 		if result != nil {
 			result.SetupMs = setupMs
+			emitLiveText(ctx, result.Log)
 			result.Log = withNotes(notes, result.Log)
 			return *result, nil
 		}
 		defer services.stop()
 		run.network = services.network
 		run.hosts = services.hosts
+		if services.sharedNet && len(services.sharedNetHosts) > 0 {
+			hostsFile, cleanupHosts, err := writeContainerHostsFile(services.sharedNetHosts)
+			if err != nil {
+				return Result{}, err
+			}
+			defer cleanupHosts()
+			run.hostsFile = hostsFile
+		}
 		notes = append(notes, note)
+		emitLiveNote(ctx, note)
 	}
 
 	defaultHome := ""
@@ -255,8 +338,22 @@ func runContainer(ctx context.Context, workspaceRoot string, spec checks.CheckSp
 	result, err := runCommand(ctx, cmd, timeout, cleanup)
 	result.SetupMs = setupMs
 	result.Cached = cached
+	result.CacheHits = cacheHits
+	result.CacheMisses = cacheMisses
+	result.Runtime = "container"
+	result.DockerfileHash = dockerfileHash
 	result.Log = withNotes(notes, result.Log)
 	return result, err
+}
+
+func dirHasEntries(dir string) bool {
+	f, err := os.Open(dir)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	names, err := f.Readdirnames(1)
+	return len(names) > 0 && (err == nil || errors.Is(err, io.EOF))
 }
 
 // withNotes puts what the daemon did before the check ran (built or reused
@@ -274,6 +371,27 @@ func withNotes(notes []string, log string) string {
 	return b.String() + log
 }
 
+func emitLiveNote(ctx context.Context, note string) {
+	if strings.TrimSpace(note) == "" {
+		return
+	}
+	if live := liveOutputWriter(ctx); live != nil {
+		_, _ = io.WriteString(live, "[gitslice] "+note+"\n")
+	}
+}
+
+func emitLiveText(ctx context.Context, text string) {
+	if text == "" {
+		return
+	}
+	if live := liveOutputWriter(ctx); live != nil {
+		_, _ = io.WriteString(live, text)
+		if !strings.HasSuffix(text, "\n") {
+			_, _ = io.WriteString(live, "\n")
+		}
+	}
+}
+
 func oneLine(s string) string {
 	s = strings.TrimSpace(s)
 	if i := strings.IndexByte(s, '\n'); i >= 0 {
@@ -288,12 +406,22 @@ func runCommand(ctx context.Context, cmd *exec.Cmd, timeout time.Duration, clean
 	cmdCtx := exec.CommandContext(runCtx, cmd.Path, cmd.Args[1:]...)
 	cmdCtx.Dir = cmd.Dir
 	cmdCtx.Env = cmd.Env
-	pg := newProcessGroup(cmdCtx)
+	graceful := isPodmanBinary(cmd.Path)
+	var pg *processGroup
+	if graceful {
+		pg = newGracefulProcessGroup(cmdCtx, podmanCancelGrace)
+	} else {
+		pg = newProcessGroup(cmdCtx)
+	}
 	defer pg.Close()
 
 	var output cappedBuffer
-	cmdCtx.Stdout = &output
-	cmdCtx.Stderr = &output
+	var outWriter io.Writer = &output
+	if live := liveOutputWriter(ctx); live != nil {
+		outWriter = io.MultiWriter(&output, live)
+	}
+	cmdCtx.Stdout = outWriter
+	cmdCtx.Stderr = outWriter
 
 	cleanupRan := false
 	runCleanup := func() {
@@ -313,12 +441,14 @@ func runCommand(ctx context.Context, cmd *exec.Cmd, timeout time.Duration, clean
 		// The command passed, but something it started still held its
 		// output open; stop what is left of its process group.
 		_ = pg.Kill()
-		output.Write([]byte(fmt.Sprintf("\ngitslice: the check exited but processes it started kept its output open for %s; stopped them\n", outputWaitDelay)))
+		_, _ = outWriter.Write([]byte(fmt.Sprintf("\ngitslice: the check exited but processes it started kept its output open for %s; stopped them\n", outputWaitDelay)))
 		err = nil
 	}
 	log := output.String()
 	if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
-		_ = pg.Kill()
+		if !graceful {
+			_ = pg.Kill()
+		}
 		runCleanup()
 		return Result{
 			Status:   "errored",
@@ -420,6 +550,10 @@ func containerRunArgs(root, image, containerName string, spec checks.CheckSpec, 
 		return nil, err
 	}
 
+	if run.appleContainer {
+		return appleContainerRunArgs(root, image, containerName, spec, run, cachePaths, memLimit, cpuLimit)
+	}
+
 	args := []string{
 		"run",
 		"--rm",
@@ -441,7 +575,19 @@ func containerRunArgs(root, image, containerName string, spec checks.CheckSpec, 
 		args = append(args, "--cpus="+cpuLimit)
 	}
 	args = append(args, managedContainerLabelArgs()...)
-	args = append(args, run.user...)
+	joinedContainerNet := strings.HasPrefix(run.network, "container:")
+	// On legacy rootless Podman CNI, service containers run in Podman's
+	// rootless user namespace (without --userns=keep-id). Joining their
+	// network namespace (--network=container:<anchor>) from a new
+	// --userns=keep-id child user namespace causes runc to fail with
+	// `mount sysfs:/sys: operation not permitted` because the child user
+	// namespace does not own the anchor container's network namespace.
+	// Omitting --userns=keep-id keeps the check container in the same
+	// rootless user namespace (where container UID 0 maps to the host user,
+	// matching rootless Docker, with --cap-drop=ALL still enforced).
+	if !(joinedContainerNet && run.rootless && run.podmanCNI) {
+		args = append(args, run.user...)
+	}
 	workdir := containerWorkingDir(spec.WorkingDir)
 	if run.workspaceTmpfs != "" {
 		args = append(args, "-v", root+":"+containerWorkspaceSrcPath+":ro")
@@ -450,6 +596,9 @@ func containerRunArgs(root, image, containerName string, spec checks.CheckSpec, 
 		args = append(args, "-v", root+":"+containerWorkspacePath)
 	}
 	for _, cachePath := range cachePaths {
+		if run.inlinedCaches[cachePath] {
+			continue
+		}
 		hostDir, ok := run.cacheDirs[cachePath]
 		if !ok {
 			return nil, fmt.Errorf("no cache folder for %s", cachePath)
@@ -463,6 +612,8 @@ func containerRunArgs(root, image, containerName string, spec checks.CheckSpec, 
 	} else {
 		args = append(args, "-w", workdir)
 	}
+	bridgeHost := envBridgeHostGateway(spec.Env)
+	needsPodmanSlirpHostLoopback := bridgeHost == "host.containers.internal" && run.rootless && run.podmanCNI && run.network == "" && spec.Network && !HostNetwork()
 	switch {
 	case run.network != "":
 		args = append(args, "--network="+run.network)
@@ -477,20 +628,154 @@ func containerRunArgs(root, image, containerName string, spec checks.CheckSpec, 
 		args = append(args, "--network=none")
 	case HostNetwork():
 		args = append(args, "--network="+hostNetwork)
+	case needsPodmanSlirpHostLoopback:
+		// Podman 3.x (e.g. Debian 11's Podman 3.0.1) neither auto-injects
+		// host.containers.internal nor accepts Docker's "host-gateway" keyword
+		// in --add-host. Enable slirp4netns host-loopback access and map
+		// host.containers.internal to the slirp4netns gateway IP (10.0.2.2).
+		args = append(args, "--network=slirp4netns:allow_host_loopback=true")
 	}
-	for _, host := range run.hosts {
-		args = append(args, "--add-host", host+":127.0.0.1")
+	if !joinedContainerNet {
+		for _, host := range run.hosts {
+			args = append(args, "--add-host", host+":127.0.0.1")
+		}
+	}
+	if run.hostsFile != "" {
+		args = append(args, "-v", run.hostsFile+":/etc/hosts:ro")
+	}
+	hasNetwork := run.network != "" || spec.Network || HostNetwork()
+	if hasNetwork && !HostNetwork() && !joinedContainerNet {
+		switch bridgeHost {
+		case "host.docker.internal":
+			args = append(args, "--add-host", "host.docker.internal:host-gateway")
+		case "host.containers.internal":
+			if needsPodmanSlirpHostLoopback {
+				args = append(args, "--add-host", "host.containers.internal:10.0.2.2")
+			}
+			// Podman 3.1+/4.x/5.x natively inject host.containers.internal;
+			// passing ":host-gateway" fails on Podman < 4.1.
+		}
 	}
 	if run.envFile != "" {
 		args = append(args, "--env-file", run.envFile)
 	} else if _, ok := spec.Env["HOME"]; run.home && !ok {
 		args = append(args, "-e", "HOME="+containerHome)
 	}
+	args = append(args, containerRunTLSArgs(spec, hasNetwork)...)
+	// Clear any image-defined ENTRYPOINT (e.g. gitleaks, trivy, semgrep) so our
+	// shell command executes instead of being passed as subcommand args to it.
+	args = append(args, "--entrypoint", "")
 	if run.workspaceTmpfs != "" {
 		args = append(args, "--", image, "sh", "-c", stageWorkspaceScript(), "gitslice-stage", workdir, spec.Run)
 	} else {
-		args = append(args, "--", image, "sh", "-c", spec.Run)
+		args = append(args, "--", image, "sh", "-c", containerShellBootstrap, "gitslice-run", spec.Run)
 	}
+	return args, nil
+}
+
+// writeContainerHostsFile creates a temporary 0644 /etc/hosts file mapping
+// localhost plus each "host:ip" entry so containers joining another
+// container's netns under Podman 3.x (where --add-host is disallowed and
+// Podman does not inherit the anchor's --add-host entries) can resolve
+// co-located services without DNS.
+func writeContainerHostsFile(hostEntries []string) (string, func(), error) {
+	f, err := os.CreateTemp("", "gitslice-hosts-*")
+	if err != nil {
+		return "", nil, fmt.Errorf("create container hosts file: %w", err)
+	}
+	path := f.Name()
+	cleanup := func() { _ = os.Remove(path) }
+
+	var b strings.Builder
+	b.WriteString("127.0.0.1 localhost\n")
+	b.WriteString("::1 localhost ip6-localhost ip6-loopback\n")
+	for _, entry := range hostEntries {
+		host, ip, ok := strings.Cut(entry, ":")
+		if !ok || host == "" || ip == "" {
+			continue
+		}
+		b.WriteString(ip)
+		b.WriteByte(' ')
+		b.WriteString(host)
+		b.WriteByte('\n')
+	}
+	if _, err := f.WriteString(b.String()); err != nil {
+		_ = f.Close()
+		cleanup()
+		return "", nil, fmt.Errorf("write container hosts file: %w", err)
+	}
+	if err := f.Chmod(0o644); err != nil {
+		_ = f.Close()
+		cleanup()
+		return "", nil, fmt.Errorf("chmod container hosts file: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		cleanup()
+		return "", nil, fmt.Errorf("close container hosts file: %w", err)
+	}
+	return path, cleanup, nil
+}
+
+// containerShellBootstrap runs $1 under bash when installed inside the image
+// (supporting set -euo pipefail, [[ ]], arrays, and process substitution) and
+// transparently falls back to POSIX sh on minimal Alpine/BusyBox images.
+const containerShellBootstrap = `if command -v bash >/dev/null 2>&1; then exec bash -c "$1"; else exec sh -c "$1"; fi`
+
+func envBridgeHostGateway(env map[string]string) string {
+	if len(env) == 0 {
+		return ""
+	}
+	u := strings.ToLower(strings.TrimSpace(env["GITSLICE_BRIDGE_URL"]))
+	for _, host := range []string{"host.docker.internal", "host.containers.internal"} {
+		if strings.HasPrefix(u, "http://"+host+":") ||
+			strings.HasPrefix(u, "https://"+host+":") ||
+			strings.HasPrefix(u, "http://"+host+"/") ||
+			strings.HasPrefix(u, "https://"+host+"/") {
+			return host
+		}
+	}
+	return ""
+}
+
+// appleContainerRunArgs builds CLI arguments for Apple's native macOS
+// `container` CLI (https://github.com/apple/container). Each container runs in
+// its own lightweight Linux VM; Docker-only Linux flags (--security-opt,
+// --pids-limit, --tmpfs) are omitted, while --arch and --cap-drop ALL are
+// passed (supported by Apple container 1.x).
+func appleContainerRunArgs(root, image, containerName string, spec checks.CheckSpec, run containerRun, cachePaths []string, memLimit, cpuLimit string) ([]string, error) {
+	args := []string{
+		"run",
+		"--rm",
+		"--name", containerName,
+	}
+	if arch := AppleContainerArch(); arch != "" {
+		args = append(args, "--arch", arch)
+	}
+	args = append(args,
+		"--cap-drop", "ALL",
+		"--memory", memLimit,
+		"--cpus", cpuLimit,
+	)
+	args = append(args, managedContainerLabelArgs()...)
+	args = append(args, "-v", root+":"+containerWorkspacePath)
+	for _, cachePath := range cachePaths {
+		if run.inlinedCaches[cachePath] {
+			continue
+		}
+		hostDir, ok := run.cacheDirs[cachePath]
+		if !ok {
+			return nil, fmt.Errorf("no cache folder for %s", cachePath)
+		}
+		args = append(args, "-v", hostDir+":"+cachePath)
+	}
+	args = append(args, "-w", containerWorkingDir(spec.WorkingDir))
+	if !spec.Network && !HostNetwork() {
+		args = append(args, "--network", "none")
+	}
+	if run.envFile != "" {
+		args = append(args, "--env-file", run.envFile)
+	}
+	args = append(args, image, "sh", "-c", containerShellBootstrap, "gitslice-run", spec.Run)
 	return args, nil
 }
 
@@ -515,6 +800,23 @@ func checkCacheDirs(spec checks.CheckSpec) (map[string]string, error) {
 	return out, nil
 }
 
+// RemoveContainer removes a container (and its anonymous volumes for Docker/Podman).
+func RemoveContainer(runtimePath, name string) {
+	removeContainer(runtimePath, name)
+}
+
+// WriteContainerEnvFile writes validated container environment variables to a
+// 0600 temporary file suitable for --env-file.
+func WriteContainerEnvFile(env map[string]string, defaultHome string) (string, func(), error) {
+	return writeContainerEnvFile(env, defaultHome)
+}
+
+// ManagedContainerLabelArgs returns the CLI --label arguments identifying a
+// gitslice-managed container and its owner process PID.
+func ManagedContainerLabelArgs() []string {
+	return managedContainerLabelArgs()
+}
+
 // removeContainer removes a container and its anonymous volumes.
 func removeContainer(runtime, name string) {
 	if name == "" || strings.HasPrefix(name, "-") || strings.ContainsAny(name, " \t\r\n\x00") {
@@ -522,9 +824,21 @@ func removeContainer(runtime, name string) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), containerCleanupTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, runtime, "rm", "-f", "-v", "--", name)
-	cmd.Env = containerClientEnv()
-	_ = cmd.Run()
+	var cmd *exec.Cmd
+	if isAppleContainerBinary(runtime) {
+		cmd = exec.CommandContext(ctx, runtime, "delete", "--force", name)
+	} else {
+		cmd = exec.CommandContext(ctx, runtime, "rm", "-f", "-v", "--", name)
+	}
+	cmd.Env = containerEnvForBinary(runtime)
+	if isPodmanBinary(runtime) {
+		cmd.WaitDelay = podmanCancelGrace + runtimeCommandWaitDelay
+		pg := newGracefulProcessGroup(cmd, podmanCancelGrace)
+		defer pg.Close()
+		_ = pg.Run(cmd)
+		return
+	}
+	_ = runRuntimeCmd(cmd)
 }
 
 func normalizedContainerCachePaths(values []string) ([]string, error) {

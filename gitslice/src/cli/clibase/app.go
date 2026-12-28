@@ -4,7 +4,7 @@ import (
 	"context"
 	"io"
 
-	"gitslice.io/gitslice/contracts/workspace"
+	"gitslice.io/gitslice/cli/internal/workspace"
 	corev1 "gitslice.io/gitslice/proto/core/v1"
 	"google.golang.org/grpc"
 )
@@ -34,7 +34,8 @@ type Session interface {
 	Check() corev1.CheckServiceClient
 	Secret() corev1.SecretServiceClient
 	Automation() corev1.AutomationServiceClient
-	Feedback() corev1.FeedbackServiceClient
+	Notification() corev1.NotificationServiceClient
+	Issue() corev1.IssueServiceClient
 }
 
 // App provides the shared CLI runtime capabilities (IO streams, config/env,
@@ -55,6 +56,7 @@ type App interface {
 	ReadPartialUserConfig() (workspace.UserConfig, error)
 	WriteUserConfig(cfg workspace.UserConfig) error
 	ReadWorkspaceConfig() (workspace.Config, error)
+	ResolveCommitLogPath(raw string) (string, error)
 
 	WithSession(ctx context.Context, fn func(s Session) error) error
 	DialServer(ctx context.Context, addr string) (*grpc.ClientConn, error)

@@ -11,8 +11,13 @@ import (
 	"sync/atomic"
 	"time"
 
+	"gitslice.io/gitslice/cli/internal/checkexec"
+	"gitslice.io/gitslice/cli/internal/transfer"
 	clientcache "gitslice.io/gitslice/client/cache"
+	"gitslice.io/gitslice/contracts/checks"
+	"gitslice.io/gitslice/contracts/edgeclient"
 	corev1 "gitslice.io/gitslice/proto/core/v1"
+	"golang.org/x/sync/singleflight"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -119,15 +124,39 @@ func (h HostCallbacks) objectCache() (*clientcache.ObjectCache, error) {
 
 // Daemon supervises standby polling and CI/automation check runs.
 type Daemon struct {
-	Host       HostCallbacks
-	BaseCtx    context.Context
-	WorkingDir string
-	SendQueue  *SendQueue
-	Name       string   // registered daemon name, as given
-	Runtime    string   // registered runtime ("automation" or "events")
-	EventsOnly bool     // listen for push events only; never execute CI checks
-	Labels     []string // optional runner labels (--label / GITSLICE_RUNNER_LABELS)
-	DaemonID   string   // registered daemon id from server ack; guarded by mu
+	Host                 HostCallbacks
+	BaseCtx              context.Context
+	WorkingDir           string
+	SendQueue            *SendQueue
+	Name                 string   // registered daemon name, as given
+	Runtime              string   // registered runtime ("automation" or "events")
+	EventsOnly           bool     // listen for push events only; never execute CI checks
+	Labels               []string // optional runner labels (--label / GITSLICE_RUNNER_LABELS)
+	AgentHarnesses       []string // local coding agent CLIs opted in via --agent-harness
+	AgentSandbox         string   // "host" (default) or "container"
+	AgentRuntime         string   // container runtime preference for --agent-sandbox container
+	AgentImage           string   // default container image for --agent-sandbox container
+	AgentPassEnv         []string // extra host env keys allowed for sandboxed agents
+	AgentEgressAllow     []string // extra allowed egress hosts for the sandbox proxy
+	AgentProxy           bool     // enables host-side credential-injecting & egress-allowlist proxy
+	AgentMemory          string   // memory limit for sandboxed container agents (default "4g")
+	AgentCPUs            string   // CPU limit for sandboxed container agents (default "2")
+	AgentSkipPermissions bool     // bypass interactive harness permission prompts on headless host runs
+	// OnRunnerJobReady wakes the runner's runs_on claim loop immediately when
+	// the server pushes a RunnerJobReady notice over the Connect stream.
+	OnRunnerJobReady func(*corev1.RunnerJobReady)
+	// OnCancelAutomationRun cancels an active local automation run immediately
+	// when the server pushes a CancelAutomationRun notice.
+	OnCancelAutomationRun func(*corev1.CancelAutomationRun)
+	// OnStandbyChange notifies the runner's runs_on claim loop when the daemon
+	// detaches into standby or wakes from the doorbell so it never sleeps on a
+	// stale push-connected interval.
+	OnStandbyChange func()
+	// ExternalBusy reports whether out-of-band runner work (such as active
+	// runs_on bash/agent automation jobs) is currently executing so the daemon
+	// never detaches into standby or auto-upgrades mid-job.
+	ExternalBusy func() bool
+	DaemonID     string // registered daemon id from server ack; guarded by mu
 	// InstanceID names this process to the server, which sends each check
 	// run to one process of a daemon (design/32 layer 3).
 	InstanceID string
@@ -144,10 +173,11 @@ type Daemon struct {
 	pollConn            *grpc.ClientConn
 	Quiet               bool
 
-	idleMu       sync.Mutex
-	lastActivity time.Time
-	activeWork   int
-	idleShutdown bool
+	idleMu          sync.Mutex
+	lastActivity    time.Time
+	activeWork      int
+	activeWorkCount atomic.Int32
+	idleShutdown    bool
 
 	// CheckSlots bounds how many checks run at once
 	// (GITSLICE_CHECK_CONCURRENCY); nil runs every dispatched check at once.
@@ -155,12 +185,14 @@ type Daemon struct {
 
 	// EventsSocket, when non-empty on Unix, exposes a local user-private Unix
 	// domain socket so local CLI watchers can reuse this daemon's live
-	// RunnerService.Connect stream for push notifications (design/44).
-	EventsSocket string
-	eventRelay   *eventRelayHub
-	subSyncMu    sync.Mutex
-	wakeStandby  chan struct{}
-	connectedCh  chan struct{} // closed whenever SendQueue becomes non-nil; recreated under mu
+	// RunnerService.Connect stream for push notifications (design/44) and `gs ci`
+	// can delegate local containerized checks through the runner's CheckSlots.
+	EventsSocket     string
+	LocalCheckRunner func(ctx context.Context, workspaceRoot string, spec checks.CheckSpec) (checkexec.Result, error)
+	eventRelay       *eventRelayHub
+	subSyncMu        sync.Mutex
+	wakeStandby      chan struct{}
+	connectedCh      chan struct{} // closed whenever SendQueue becomes non-nil; recreated under mu
 
 	// AutoUpgrade, when configured and enabled, checks for newer gs releases
 	// while the runner is idle, installs atomically, and returns
@@ -168,6 +200,7 @@ type Daemon struct {
 	AutoUpgrade    *AutoUpgrader
 	upgradeDrain   atomic.Bool
 	upgradedBinary atomic.Value // string
+	upgradeWake    chan struct{}
 
 	// Once enables ephemeral mode: handle a single dispatched check batch,
 	// wait for terminal check updates to be acknowledged by the server, and
@@ -190,20 +223,34 @@ type Daemon struct {
 	maintenanceRunning     bool
 	lastDiskMaintenanceAt  time.Time
 	diskMaintenanceEnabled atomic.Bool
+
+	// treeFetchFlight coalesces concurrent commit tree/blob fetches across
+	// sibling checks on the same ResultTreeId.
+	treeFetchFlight singleflight.Group
+
+	// warmWritebackMu guards deduplication of concurrent warm-cache writebacks
+	// for the same (slice, mount, scope) key and lazy initialization of
+	// warmWritebackSlots.
+	warmWritebackMu       sync.Mutex
+	warmWritebackInFlight map[string]struct{}
+	warmWritebackSlots    chan struct{}
 }
 
 // NewDaemon constructs a Daemon with initialized state maps and instance ID.
 func NewDaemon(baseCtx context.Context, host HostCallbacks) *Daemon {
 	return &Daemon{
-		Host:            host,
-		BaseCtx:         baseCtx,
-		checkRuns:       map[string]context.CancelFunc{},
-		recentCheckRuns: map[string]struct{}{},
-		CheckSlots:      CheckSlotsFromEnv(),
-		InstanceID:      NewInstanceID(),
-		eventRelay:      newEventRelayHub(),
-		wakeStandby:     make(chan struct{}, 1),
-		connectedCh:     make(chan struct{}),
+		Host:                  host,
+		BaseCtx:               baseCtx,
+		checkRuns:             map[string]context.CancelFunc{},
+		recentCheckRuns:       map[string]struct{}{},
+		CheckSlots:            CheckSlotsFromEnv(),
+		InstanceID:            NewInstanceID(),
+		eventRelay:            newEventRelayHub(),
+		wakeStandby:           make(chan struct{}, 1),
+		upgradeWake:           make(chan struct{}, 1),
+		connectedCh:           make(chan struct{}),
+		warmWritebackInFlight: map[string]struct{}{},
+		warmWritebackSlots:    make(chan struct{}, defaultWarmCacheWritebackWorkers),
 	}
 }
 
@@ -377,6 +424,9 @@ func (d *Daemon) ServeConnection(ctx context.Context, name, runtimeName string, 
 		d.connectedCh = nil
 	}
 	d.mu.Unlock()
+	// Signal listeners (such as the runs_on poller) now that d.Connected() is
+	// true, closing the race where Standby() notified before Connect() finished.
+	d.notifyStandbyChange()
 	defer func() {
 		cancel()
 		_ = sendQueue.Wait()
@@ -394,6 +444,7 @@ func (d *Daemon) ServeConnection(ctx context.Context, name, runtimeName string, 
 	}()
 
 	d.SetDaemonID(ack.GetDaemonId())
+	d.notifyCLIUpdate(ack.GetLatestCliVersion())
 	lastInbound := NewInboundState(time.Now())
 	if reportOnline {
 		if d.Host.ReportOnline != nil {
@@ -407,7 +458,9 @@ func (d *Daemon) ServeConnection(ctx context.Context, name, runtimeName string, 
 
 	go d.resendPendingAll()
 	if d.HasEventSubscribers() {
-		go d.syncEventSubscriptions(connCtx)
+		go func() {
+			_ = d.syncEventSubscriptions(connCtx)
+		}()
 	}
 	go d.runHeartbeat(connCtx, cancel)
 	if d.DetachAfter > 0 && !d.StandbyUnsupported.Load() {
@@ -465,6 +518,18 @@ func (d *Daemon) CurrentDaemonID() string {
 	return d.DaemonID
 }
 
+// Connected reports whether the daemon currently holds an active gRPC Connect
+// push stream (as opposed to detached standby or reconnecting).
+func (d *Daemon) Connected() bool {
+	if d == nil {
+		return false
+	}
+	d.mu.Lock()
+	connected := d.SendQueue != nil
+	d.mu.Unlock()
+	return connected
+}
+
 // UpgradedBinaryPath returns the binary path installed when Run returned
 // ErrUpgradeRestart.
 func (d *Daemon) UpgradedBinaryPath() string {
@@ -486,7 +551,56 @@ func (d *Daemon) tryAutoUpgrade(ctx context.Context) bool {
 	return true
 }
 
+// notifyCLIUpdate latches a server-pushed CLI release tag and immediately
+// triggers an upgrade drain if the runner is currently idle.
+func (d *Daemon) notifyCLIUpdate(tag string) {
+	if d == nil || d.AutoUpgrade == nil || strings.TrimSpace(tag) == "" {
+		return
+	}
+	if d.AutoUpgrade.NotifyAvailable(tag) {
+		d.triggerUpgradeIfIdle()
+	}
+}
+
+// NotifyIdle signals that in-flight runner work (checks, automation jobs, or
+// event watchers) may have reached zero so any latched CLI update upgrades
+// immediately without waiting for the next periodic check interval.
+func (d *Daemon) NotifyIdle() {
+	if d == nil {
+		return
+	}
+	d.triggerUpgradeIfIdle()
+}
+
+func (d *Daemon) triggerUpgradeIfIdle() {
+	if d == nil || d.AutoUpgrade == nil || !d.AutoUpgrade.HasPending() || !d.ChecksIdle() {
+		return
+	}
+	if d.upgradeWake != nil {
+		select {
+		case d.upgradeWake <- struct{}{}:
+		default:
+		}
+	}
+}
+
 func (d *Daemon) runAutoUpgradeWatch(ctx context.Context, cancelConn context.CancelFunc) {
+	tryDrain := func() bool {
+		if !d.AutoUpgrade.Due() || !d.ChecksIdle() {
+			return false
+		}
+		// Close the Connect stream cleanly first so the server cannot
+		// dispatch a new check while the binary is being replaced.
+		d.upgradeDrain.Store(true)
+		cancelConn()
+		return true
+	}
+	// If the server already advertised a newer release at registration time
+	// (or a pending update was latched before reconnect), upgrade immediately
+	// when idle without waiting for a ticker.
+	if d.AutoUpgrade.HasPending() && tryDrain() {
+		return
+	}
 	every := min(max(d.AutoUpgrade.Interval()/4, 5*time.Second), 5*time.Minute)
 	if d.AutoUpgrade.Interval() < every {
 		every = max(d.AutoUpgrade.Interval(), 10*time.Millisecond)
@@ -497,15 +611,14 @@ func (d *Daemon) runAutoUpgradeWatch(ctx context.Context, cancelConn context.Can
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
-			if !d.AutoUpgrade.Due() || !d.ChecksIdle() {
-				continue
+		case <-d.upgradeWake:
+			if tryDrain() {
+				return
 			}
-			// Close the Connect stream cleanly first so the server cannot
-			// dispatch a new check while the binary is being replaced.
-			d.upgradeDrain.Store(true)
-			cancelConn()
-			return
+		case <-ticker.C:
+			if tryDrain() {
+				return
+			}
 		}
 	}
 }
@@ -558,4 +671,28 @@ func (d *Daemon) finishOnce() {
 	if cancel != nil {
 		cancel()
 	}
+}
+
+func (d *Daemon) newEdgeClient(ctx context.Context, serverAddr string, sliceRef *corev1.SliceRef, commitID string) *edgeclient.Client {
+	if d == nil || sliceRef == nil {
+		return nil
+	}
+	addr := strings.TrimSpace(serverAddr)
+	if addr == "" {
+		addr = strings.TrimSpace(d.Host.ServerAddr)
+	}
+	if addr == "" || strings.TrimSpace(d.Host.Token) == "" {
+		return nil
+	}
+	edge, err := transfer.NewEdgeClient(transfer.EdgeConfig{
+		ServerAddr: addr,
+		Token:      d.Host.Token,
+		Insecure:   d.Host.Insecure || d.Host.insecureFromContext(ctx),
+		SliceRef:   sliceRef,
+		CommitID:   commitID,
+	})
+	if err != nil {
+		return nil
+	}
+	return edge
 }

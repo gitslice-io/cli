@@ -1,6 +1,7 @@
 package checkexec
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"os/exec"
@@ -470,4 +471,168 @@ func envFlagValues(args []string) []string {
 		}
 	}
 	return values
+}
+
+func TestRunWithLiveOutput(t *testing.T) {
+	var streamed bytes.Buffer
+	ctx := WithLiveOutput(context.Background(), &streamed)
+	result, err := Run(ctx, t.TempDir(), checks.CheckSpec{Run: "printf 'hello-live\\n'"})
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if result.Status != "passed" || result.ExitCode != 0 {
+		t.Fatalf("result = %#v, want passed exit 0", result)
+	}
+	if !strings.Contains(streamed.String(), "hello-live") {
+		t.Fatalf("streamed output = %q, want hello-live", streamed.String())
+	}
+	if !strings.Contains(result.Log, "hello-live") {
+		t.Fatalf("captured Log = %q, want hello-live", result.Log)
+	}
+}
+
+func TestExportedContainerHelpers(t *testing.T) {
+	// ManagedContainerLabelArgs includes managed and owner_pid labels.
+	labels := ManagedContainerLabelArgs()
+	if !containsArgPair(labels, "--label", managedLabelKey+"=1") {
+		t.Fatalf("ManagedContainerLabelArgs() = %v, want %s=1", labels, managedLabelKey)
+	}
+	foundPID := false
+	for i := 0; i+1 < len(labels); i++ {
+		if labels[i] == "--label" && strings.HasPrefix(labels[i+1], ownerPIDLabelKey+"=") {
+			foundPID = true
+		}
+	}
+	if !foundPID {
+		t.Fatalf("ManagedContainerLabelArgs() = %v, want %s=<pid>", labels, ownerPIDLabelKey)
+	}
+
+	// WriteContainerEnvFile writes sorted key=value pairs and cleans up.
+	emptyPath, emptyCleanup, err := WriteContainerEnvFile(nil, "")
+	if err != nil {
+		t.Fatalf("WriteContainerEnvFile(nil, '') error = %v", err)
+	}
+	if emptyPath != "" {
+		t.Fatalf("WriteContainerEnvFile(nil, '') path = %q, want empty", emptyPath)
+	}
+	emptyCleanup()
+
+	envFile, cleanup, err := WriteContainerEnvFile(map[string]string{"B": "2", "A": "1"}, "/tmp/home")
+	if err != nil {
+		t.Fatalf("WriteContainerEnvFile() error = %v", err)
+	}
+	raw, err := os.ReadFile(envFile)
+	if err != nil {
+		t.Fatalf("read envFile: %v", err)
+	}
+	if want := "HOME=/tmp/home\nA=1\nB=2\n"; string(raw) != want {
+		t.Fatalf("envFile = %q, want %q", string(raw), want)
+	}
+	cleanup()
+	if _, err := os.Stat(envFile); !os.IsNotExist(err) {
+		t.Fatalf("envFile still exists after cleanup: %v", err)
+	}
+
+	if runtime.GOOS == "windows" {
+		return
+	}
+
+	// RemoveContainer invokes `rm -f -v -- <name>` for Docker and `delete --force <name>` for Apple container.
+	binDir := t.TempDir()
+	dockerLog := filepath.Join(binDir, "docker.log")
+	dockerBin := writeFakeRuntimeBin(t, binDir, "docker", "#!/bin/sh\necho \"$@\" > \""+dockerLog+"\"\n")
+	RemoveContainer(dockerBin, "gitslice-agent-123")
+	gotDocker, err := os.ReadFile(dockerLog)
+	if err != nil {
+		t.Fatalf("read docker.log: %v", err)
+	}
+	if got := strings.TrimSpace(string(gotDocker)); got != "rm -f -v -- gitslice-agent-123" {
+		t.Fatalf("RemoveContainer(docker) args = %q, want %q", got, "rm -f -v -- gitslice-agent-123")
+	}
+
+	appleLog := filepath.Join(binDir, "container.log")
+	appleBin := writeFakeRuntimeBin(t, binDir, "container", "#!/bin/sh\necho \"$@\" > \""+appleLog+"\"\n")
+	RemoveContainer(appleBin, "gitslice-agent-456")
+	gotApple, err := os.ReadFile(appleLog)
+	if err != nil {
+		t.Fatalf("read container.log: %v", err)
+	}
+	if got := strings.TrimSpace(string(gotApple)); got != "delete --force gitslice-agent-456" {
+		t.Fatalf("RemoveContainer(container) args = %q, want %q", got, "delete --force gitslice-agent-456")
+	}
+
+	// Invalid container names are ignored without invoking the runtime.
+	invalidLog := filepath.Join(binDir, "invalid.log")
+	invalidBin := writeFakeRuntimeBin(t, binDir, "docker-invalid", "#!/bin/sh\necho \"$@\" > \""+invalidLog+"\"\n")
+	RemoveContainer(invalidBin, "-bad-name")
+	RemoveContainer(invalidBin, "")
+	if _, err := os.Stat(invalidLog); !os.IsNotExist(err) {
+		t.Fatalf("RemoveContainer unexpectedly invoked runtime for invalid container name")
+	}
+}
+
+func TestContainerRunArgsEntrypointShellAndTLSPassthrough(t *testing.T) {
+	caFile := filepath.Join(t.TempDir(), "proxy-ca.crt")
+	if err := os.WriteFile(caFile, []byte("-----BEGIN CERTIFICATE-----\ntest\n-----END CERTIFICATE-----\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SSL_CERT_FILE", caFile)
+
+	// Networked container mounts host SSL_CERT_FILE read-only, sets TLS CA env vars,
+	// clears image ENTRYPOINT, and runs containerShellBootstrap.
+	netArgs, err := containerRunArgs("/tmp/ws", "zricethezav/gitleaks:v8.30.1", testContainerName, checks.CheckSpec{
+		Run:     "set -euo pipefail; echo ok",
+		Network: true,
+		Env:     map[string]string{"CURL_CA_BUNDLE": "/custom/ca.pem"},
+	}, containerRun{})
+	if err != nil {
+		t.Fatalf("containerRunArgs(network) error = %v", err)
+	}
+	if !containsArgPair(netArgs, "--entrypoint", "") {
+		t.Fatalf("args missing --entrypoint \"\": %#v", netArgs)
+	}
+	wantContainerCA := caFile
+	if !strings.HasPrefix(caFile, "/") {
+		wantContainerCA = "/etc/ssl/certs/gitslice-host-ca.crt"
+	}
+	if !containsArgPair(netArgs, "-v", caFile+":"+wantContainerCA+":ro") {
+		t.Fatalf("args missing host CA bind mount: %#v", netArgs)
+	}
+	if !containsArgPair(netArgs, "-e", "SSL_CERT_FILE="+wantContainerCA) || !containsArgPair(netArgs, "-e", "NODE_EXTRA_CA_CERTS="+wantContainerCA) {
+		t.Fatalf("args missing host CA env passthrough: %#v", netArgs)
+	}
+	// Explicit spec.Env key must not be overwritten.
+	if containsArgPair(netArgs, "-e", "CURL_CA_BUNDLE="+wantContainerCA) {
+		t.Fatalf("args overwrote explicit CURL_CA_BUNDLE from spec.Env: %#v", netArgs)
+	}
+	sepIdx := slices.Index(netArgs, "--")
+	if sepIdx < 0 || len(netArgs)-sepIdx != 7 {
+		t.Fatalf("args tail = %#v, want [-- image sh -c bootstrap gitslice-run script]", netArgs[max(sepIdx, 0):])
+	}
+	if netArgs[sepIdx+4] != containerShellBootstrap || netArgs[sepIdx+6] != "set -euo pipefail; echo ok" {
+		t.Fatalf("unexpected shell bootstrap tail: %#v", netArgs[sepIdx:])
+	}
+
+	// Offline container (--network=none) must NOT mount host SSL_CERT_FILE.
+	t.Setenv("GITSLICE_CHECK_HOST_NETWORK", "")
+	offArgs, err := containerRunArgs("/tmp/ws", "alpine:3.20", testContainerName, checks.CheckSpec{
+		Run:     "echo offline",
+		Network: false,
+	}, containerRun{})
+	if err != nil {
+		t.Fatalf("containerRunArgs(offline) error = %v", err)
+	}
+	if containsArgPair(offArgs, "-v", caFile+":"+wantContainerCA+":ro") {
+		t.Fatalf("offline container unexpectedly mounted host CA file: %#v", offArgs)
+	}
+
+	// On Unix with bash installed, containerShellBootstrap executes bash-only syntax (set -euo pipefail).
+	if runtime.GOOS != "windows" {
+		if _, err := exec.LookPath("bash"); err == nil {
+			out, err := exec.Command("sh", "-c", containerShellBootstrap, "gitslice-run", "set -euo pipefail; printf bash-ok").CombinedOutput()
+			if err != nil || string(out) != "bash-ok" {
+				t.Fatalf("containerShellBootstrap(bash) = (%q, %v), want bash-ok", string(out), err)
+			}
+		}
+	}
 }

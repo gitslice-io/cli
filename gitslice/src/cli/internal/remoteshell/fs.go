@@ -7,8 +7,8 @@ import (
 	"sort"
 	"strings"
 
+	"gitslice.io/gitslice/cli/internal/workspace"
 	"gitslice.io/gitslice/contracts/model"
-	"gitslice.io/gitslice/contracts/workspace"
 	"gitslice.io/gitslice/core/paths"
 	corev1 "gitslice.io/gitslice/proto/core/v1"
 	"google.golang.org/grpc/codes"
@@ -162,7 +162,10 @@ func (s *Shell) finishMutation(ctx context.Context, operation string, landed Mut
 	if landed.NewRefCommitID != "" {
 		s.commitID = landed.NewRefCommitID
 	} else {
-		ref, err := s.repo.GetRef(ctx, &corev1.GetRefRequest{RefName: model.DefaultTargetRef})
+		ref, err := s.repo.GetRef(ctx, &corev1.GetRefRequest{
+			RefName: model.DefaultTargetRef,
+			Slice:   s.targetSlice,
+		})
 		if err != nil {
 			return err
 		}
@@ -366,6 +369,8 @@ func (s *Shell) resolve(value string) (string, error) {
 	} else {
 		scopeRoot := "/" + s.scope
 		switch {
+		case model.IsDepotPath(value):
+			candidate = value
 		case strings.HasPrefix(value, "/") && (value == s.root || strings.HasPrefix(value, strings.TrimRight(s.root, "/")+"/")):
 			candidate = value
 		case value == scopeRoot || strings.HasPrefix(value, scopeRoot+"/"):
@@ -387,14 +392,14 @@ func (s *Shell) resolve(value string) (string, error) {
 		return "", err
 	}
 	if !paths.Contains(s.root, cleaned) {
-		return "", s.makeOutsideSliceError("path is outside the workspace slice: "+cleaned, "Use paths under "+s.shellPath(s.root)+".")
+		return "", s.makeOutsideSliceError("path is outside the workspace slice: "+model.FormatDepotPath(cleaned), "Use paths under "+s.shellPath(s.root)+".")
 	}
 	if !s.pathInProjection(cleaned) {
 		scopeKind := "workspace slice"
 		if s.root == "/" {
 			scopeKind = "attached slice"
 		}
-		return "", s.makeOutsideSliceError("path is outside the "+scopeKind+": "+cleaned, "Use paths included by "+s.scope+".")
+		return "", s.makeOutsideSliceError("path is outside the "+scopeKind+": "+model.FormatDepotPath(cleaned), "Use paths included by "+s.scope+".")
 	}
 	return cleaned, nil
 }

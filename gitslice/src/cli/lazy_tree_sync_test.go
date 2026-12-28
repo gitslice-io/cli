@@ -205,7 +205,7 @@ func TestReceiveCheckoutHeaderAtUsesResolveSliceAndGetRefNeverCheckout(t *testin
 	if err != nil {
 		t.Fatalf("receiveCheckoutHeader: %v", err)
 	}
-	if hdrHead.commitID != "commit-head-1" || hdrHead.slice.GetId() != "slice_lazy_tree" {
+	if hdrHead.CommitID != "commit-head-1" || hdrHead.Slice.GetId() != "slice_lazy_tree" {
 		t.Fatalf("unexpected head header: %+v", hdrHead)
 	}
 
@@ -213,7 +213,7 @@ func TestReceiveCheckoutHeaderAtUsesResolveSliceAndGetRefNeverCheckout(t *testin
 	if err != nil {
 		t.Fatalf("receiveCheckoutHeaderAt: %v", err)
 	}
-	if hdrPinned.commitID != "commit-pinned-2" || hdrPinned.slice.GetDefinitionHash() != "def-hash-1" {
+	if hdrPinned.CommitID != "commit-pinned-2" || hdrPinned.Slice.GetDefinitionHash() != "def-hash-1" {
 		t.Fatalf("unexpected pinned header: %+v", hdrPinned)
 	}
 
@@ -293,7 +293,6 @@ func TestLazyTreeSyncRebasesWithoutCallingCheckout(t *testing.T) {
 		BaseCommit:     "commit-1",
 		DefinitionHash: "def-1",
 		IncludedPaths:  []string{"/acme/app"},
-		LazyTree:       true,
 	}
 	if err := r.writeMountRecord(rec); err != nil {
 		t.Fatal(err)

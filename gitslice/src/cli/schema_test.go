@@ -11,6 +11,9 @@ import (
 	"testing"
 
 	"github.com/spf13/cobra"
+	"gitslice.io/gitslice/cli/internal/cmd/schema"
+	"gitslice.io/gitslice/cli/internal/cmd/slice"
+	"gitslice.io/gitslice/cli/internal/cmd/upgrade"
 )
 
 type parsedSchemaDoc struct {
@@ -88,15 +91,14 @@ func TestSchemaCommandEmitsMachineReadableContract(t *testing.T) {
 		"gs auth logout",
 		"gs alias list",
 		"gs alias set <name> <command>",
-		"gs browse [account:slice | /account/path | workspace/path | web-page]",
-		"gs init <slice|account:slice> [dir]",
+		"gs browse [account/slice | //account/path | workspace/path | web-page]",
+		"gs init <slice|account/slice> [dir]",
 		"gs import <source>",
 		"gs sync",
 		"gs workspace sync",
 		"gs ci",
-		"gs create",
-		"gs modify",
-		"gs submit [changeset]",
+		"gs push",
+		"gs land [changeset]",
 		"gs deps [dependency-tree]",
 		"gs update-dependents [changeset]",
 		"gs switch <changeset>",
@@ -125,14 +127,16 @@ func TestSchemaCommandEmitsMachineReadableContract(t *testing.T) {
 		"gs tag create <name>",
 		"gs secret ls",
 		"gs auto ls [folder]",
-		"gs slice mirror <slice|account:slice>",
-		"gs slice secret set <slice|account:slice> <NAME> [value]",
-		"gs slice set-runner <slice|account:slice> <daemon-id>",
+		"gs slice mirror <slice|account/slice>",
+		"gs slice secret set <slice|account/slice> <NAME> [value]",
+		"gs slice set-runner <slice|account/slice> <daemon-id>",
+		"gs agent enroll [name]",
 		"gs agent create <name>",
 		"gs runner start",
 		"gs runner status",
 		"gs runner stats [runner]",
-		"gs runner stop",
+		"gs runner stop [name]",
+		"gs runner restart [name]",
 		"gs runner doctor",
 		"gs runner install",
 		"gs cs explain [changeset]",
@@ -156,13 +160,17 @@ func TestSchemaCommandEmitsMachineReadableContract(t *testing.T) {
 		"gs agent stop",
 		"gs agent doctor",
 		"gs agent install",
+		"gs checkpoint",
+		"gs rewind",
+		"gs fork",
+		"gs intent",
 	} {
 		if uses[removed] {
 			t.Fatalf("schema still includes removed command %q", removed)
 		}
 	}
 	for use, wantFlags := range map[string][]string{
-		"gs init <slice|account:slice> [dir]": {"--lazy", "--read-only", "--prefetch"},
+		"gs init <slice|account/slice> [dir]": {"--lazy", "--eager", "--preserve-root", "--read-only", "--prefetch"},
 		"gs status":                           {"--local", "--relative"},
 		"gs cs list":                          {"--slice", "--status", "--limit"},
 		"gs fs write <absolute-path> (--text text|--stdin)": {"--no-submit", "--text", "--stdin"},
@@ -225,8 +233,8 @@ func TestSchemaParityWithLiveCobraCommandTree(t *testing.T) {
 			return
 		}
 		chain := append(append([]*cobra.Command(nil), ancestors...), cmd)
-		canonical := schemaCommandCanonicalPath(root, chain)
-		use := schemaCommandUse(root, chain)
+		canonical := schema.CommandCanonicalPath(root, chain)
+		use := schema.CommandUse(root, chain)
 
 		if cmd.Hidden {
 			if _, ok := byUse[use]; ok {
@@ -256,7 +264,7 @@ func TestSchemaParityWithLiveCobraCommandTree(t *testing.T) {
 				t.Fatalf("command %q in gs schema has empty summary", use)
 			}
 			if !clibase.IsSchemaCollapsedCommand(cmd) {
-				wantFlags := collectSchemaCommandFlags(chain)
+				wantFlags := schema.CollectCommandFlags(chain)
 				if !slices.Equal(entry.Flags, wantFlags) {
 					t.Fatalf("command %q flags = %v, want %v", use, entry.Flags, wantFlags)
 				}
@@ -275,10 +283,10 @@ func TestSchemaParityWithLiveCobraCommandTree(t *testing.T) {
 }
 
 func TestStructJSONFieldsHandlesEmbeddedStructs(t *testing.T) {
-	got := clibase.StructJSONFields(reflect.TypeFor[sharedSliceOutput]())
+	got := clibase.StructJSONFields(reflect.TypeFor[slice.SharedOutput]())
 	for _, want := range []string{"id", "ref", "account", "slice", "required_human_approvals", "role"} {
 		if !slices.Contains(got, want) {
-			t.Fatalf("clibase.StructJSONFields(sharedSliceOutput) = %v, missing %q", got, want)
+			t.Fatalf("clibase.StructJSONFields(slice.SharedOutput) = %v, missing %q", got, want)
 		}
 	}
 }
@@ -310,8 +318,8 @@ func TestSchemaOutputAnnotatedCommandsBindMachineOutputAndJSONRendering(t *testi
 			return
 		}
 		chain := append(append([]*cobra.Command(nil), ancestors...), cmd)
-		canonical := schemaCommandCanonicalPath(root, chain)
-		use := schemaCommandUse(root, chain)
+		canonical := schema.CommandCanonicalPath(root, chain)
+		use := schema.CommandUse(root, chain)
 		if cmd.Annotations[schemaOutputSetAnnotation] == "true" {
 			if cmd.Annotations[schemaOutputAnnotation] == "" && cmd.Annotations[schemaOutputTypeAnnotation] == "" {
 				if got := machineOutputByUse[use]; len(got) != 0 {
@@ -333,7 +341,7 @@ func TestSchemaOutputAnnotatedCommandsBindMachineOutputAndJSONRendering(t *testi
 				if !slices.Equal(gotFields, wantFields) {
 					t.Fatalf("command %q (%s) machine_output = %v, want %v from %v", use, canonical, gotFields, wantFields, outType)
 				}
-				if _, dup := defaultSchemaCommandOutputs[canonical]; dup {
+				if schema.HasDefaultCommandOutput(canonical) {
 					t.Fatalf("command %q (%s) uses withSchemaOutput[%s] and should not duplicate defaultSchemaCommandOutputs", use, canonical, outType.Name())
 				}
 
@@ -381,7 +389,7 @@ func TestSchemaOutputAnnotatedCommandsBindMachineOutputAndJSONRendering(t *testi
 		"gs group create",
 		"gs group rm",
 		"gs group show",
-		"gs intent",
+		"gs agent enroll",
 		"gs policy",
 		"gs slice create",
 		"gs slice info",
@@ -401,7 +409,7 @@ func TestSchemaOutputAnnotatedCommandsBindMachineOutputAndJSONRendering(t *testi
 	var textBuf bytes.Buffer
 	textRunner := Runner{Stdout: &textBuf, Stderr: &bytes.Buffer{}}
 	called := false
-	if err := writeSchemaOutput(textRunner, commandOptions{Format: "text"}, versionOutput{Version: "1.2.3", GoVersion: "go1.26"}, func() error {
+	if err := writeSchemaOutput(textRunner, commandOptions{Format: "text"}, upgrade.VersionOutput{Version: "1.2.3", GoVersion: "go1.26"}, func() error {
 		called = true
 		textBuf.WriteString("human text\n")
 		return nil
@@ -413,7 +421,7 @@ func TestSchemaOutputAnnotatedCommandsBindMachineOutputAndJSONRendering(t *testi
 	}
 
 	textBuf.Reset()
-	if err := writeSchemaOutput(textRunner, commandOptions{Format: "text", Quiet: true}, versionOutput{Version: "1.2.3"}, func() error {
+	if err := writeSchemaOutput(textRunner, commandOptions{Format: "text", Quiet: true}, upgrade.VersionOutput{Version: "1.2.3"}, func() error {
 		t.Fatal("textFn should not be called when Quiet is true")
 		return nil
 	}); err != nil {

@@ -10,7 +10,7 @@ import (
 	"strings"
 
 	"github.com/peterh/liner"
-	"gitslice.io/gitslice/contracts/workspace"
+	"gitslice.io/gitslice/cli/internal/workspace"
 	corev1 "gitslice.io/gitslice/proto/core/v1"
 )
 
@@ -42,6 +42,7 @@ type Config struct {
 	Stderr        io.Writer
 	Repo          corev1.RepositoryServiceClient
 	Mutator       Mutator
+	TargetSlice   *corev1.SliceRef
 	Root          string
 	Cwd           string
 	CommitID      string
@@ -62,6 +63,7 @@ type Shell struct {
 	stderr            io.Writer
 	repo              corev1.RepositoryServiceClient
 	mutator           Mutator
+	targetSlice       *corev1.SliceRef
 	root              string
 	cwd               string
 	commitID          string
@@ -86,6 +88,7 @@ func New(cfg Config) *Shell {
 		stderr:            cfg.Stderr,
 		repo:              cfg.Repo,
 		mutator:           cfg.Mutator,
+		targetSlice:       cfg.TargetSlice,
 		root:              cfg.Root,
 		cwd:               cwd,
 		commitID:          cfg.CommitID,

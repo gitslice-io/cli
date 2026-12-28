@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"testing"
 
+	mountcmd "gitslice.io/gitslice/cli/internal/cmd/mount"
 	"gitslice.io/gitslice/cli/mountd"
 )
 
@@ -29,7 +30,7 @@ func TestWorkspaceInfoCheckoutLocal(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, "acme", "app", "AGENTS.md"), []byte("# app guide\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(root, "acme", "app", ".gitslice", "agent.yaml"), []byte("version: 1\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(root, "acme", "app", ".gitslice", "config.yaml"), []byte("version: 1\nagent:\n  mcp: true\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(gsDir, ancestorGuidesDirName, "acme", "AGENTS.md"), []byte("# org guide\n"), 0o644); err != nil {
@@ -73,7 +74,7 @@ func TestWorkspaceInfoCheckoutLocal(t *testing.T) {
 	if got.Root != root {
 		t.Fatalf("root = %q, want %q", got.Root, root)
 	}
-	if got.Workspace != "acme:app" || got.SliceRef != "acme/app" || got.SliceID != "slc_123" {
+	if got.Workspace != "acme/app" || got.SliceRef != "acme/app" || got.SliceID != "slc_123" {
 		t.Fatalf("unexpected slice identity: %+v", got)
 	}
 	if got.BaseCommitID != "sha256:base2" {
@@ -92,7 +93,7 @@ func TestWorkspaceInfoCheckoutLocal(t *testing.T) {
 	if !reflect.DeepEqual(got.AncestorAgentGuides, wantAnc) {
 		t.Fatalf("ancestor_agent_guides = %+v, want %+v", got.AncestorAgentGuides, wantAnc)
 	}
-	if !reflect.DeepEqual(got.AgentConfigs, []string{"acme/app/.gitslice/agent.yaml"}) {
+	if !reflect.DeepEqual(got.AgentConfigs, []string{"acme/app/.gitslice/config.yaml"}) {
 		t.Fatalf("agent_configs = %+v", got.AgentConfigs)
 	}
 }
@@ -120,7 +121,6 @@ func TestWorkspaceInfoLazyLocalAndMountListEnriched(t *testing.T) {
 		Files:         42,
 		IncludedPaths: []string{"/acme/app"},
 		Backend:       mountd.BackendNFS,
-		LazyTree:      true,
 		Redirects: []mountd.Redirect{
 			{Path: "acme/app/target", Type: mountd.RedirectTypeAuto},
 		},
@@ -140,9 +140,9 @@ func TestWorkspaceInfoLazyLocalAndMountListEnriched(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	prevIsMounted := isMounted
-	isMounted = func(string) bool { return false }
-	t.Cleanup(func() { isMounted = prevIsMounted })
+	prevIsMounted := mountcmd.IsMounted
+	mountcmd.IsMounted = func(string) bool { return false }
+	t.Cleanup(func() { mountcmd.IsMounted = prevIsMounted })
 
 	var stdout, stderr bytes.Buffer
 	r.Stdout = &stdout
@@ -160,7 +160,7 @@ func TestWorkspaceInfoLazyLocalAndMountListEnriched(t *testing.T) {
 	if info.Mounted == nil || *info.Mounted {
 		t.Fatalf("mounted = %v, want false", info.Mounted)
 	}
-	if info.Backend != mountd.BackendNFS || !info.LazyTree || info.FilesUnder != "./acme/app" {
+	if info.Backend != mountd.BackendNFS || info.FilesUnder != "./acme/app" {
 		t.Fatalf("unexpected lazy metadata: %+v", info)
 	}
 	if info.ChangesetID != "cs_lazy" || info.StackID != "stk_lazy" {
@@ -186,7 +186,7 @@ func TestWorkspaceInfoLazyLocalAndMountListEnriched(t *testing.T) {
 		t.Fatalf("len(workspaces) = %d, want 1", len(listResp.Workspaces))
 	}
 	entry := listResp.Workspaces[0]
-	if entry.SliceRef != "acme/app" || entry.FilesUnder != "./acme/app" || entry.Backend != mountd.BackendNFS || !entry.LazyTree {
+	if entry.SliceRef != "acme/app" || entry.FilesUnder != "./acme/app" || entry.Backend != mountd.BackendNFS {
 		t.Fatalf("unexpected mount list entry: %+v", entry)
 	}
 	if entry.ChangesetID != "cs_lazy" || entry.StackID != "stk_lazy" || !reflect.DeepEqual(entry.Redirects, []string{"acme/app/target"}) {
@@ -273,9 +273,9 @@ func TestMountEnsureAlreadyMountedSucceedsWithUnifiedJSON(t *testing.T) {
 		}
 	}()
 
-	prevIsMounted := isMounted
-	isMounted = func(path string) bool { return filepath.Clean(path) == filepath.Clean(mountDir) }
-	t.Cleanup(func() { isMounted = prevIsMounted })
+	prevIsMounted := mountcmd.IsMounted
+	mountcmd.IsMounted = func(path string) bool { return filepath.Clean(path) == filepath.Clean(mountDir) }
+	t.Cleanup(func() { mountcmd.IsMounted = prevIsMounted })
 
 	// 1. Without --ensure, gs mount still returns already_mounted error.
 	var stdout, stderr bytes.Buffer
@@ -402,9 +402,9 @@ func TestMountRedirectFlagValidationAndLiveEnsureApply(t *testing.T) {
 		}
 	}()
 
-	prevIsMounted := isMounted
-	isMounted = func(path string) bool { return filepath.Clean(path) == filepath.Clean(mountDir) }
-	t.Cleanup(func() { isMounted = prevIsMounted })
+	prevIsMounted := mountcmd.IsMounted
+	mountcmd.IsMounted = func(path string) bool { return filepath.Clean(path) == filepath.Clean(mountDir) }
+	t.Cleanup(func() { mountcmd.IsMounted = prevIsMounted })
 
 	stdout.Reset()
 	stderr.Reset()

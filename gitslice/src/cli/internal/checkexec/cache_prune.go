@@ -33,6 +33,12 @@ const (
 	// them. Tagged entries (gitslice-check-p<pid>-*) are removed as soon as
 	// their owning PID is no longer alive.
 	DefaultOrphanTempMaxAge = 2 * time.Hour
+
+	// DefaultOrphanAgentTempMaxAge bounds how long legacy untagged
+	// gitslice-agent-*, gitslice-runner-*, and gitslice-image-build-* temp
+	// directories may sit before cleanup sweeps them (longer than check temp
+	// dirs because agent runs may legitimately run for several hours).
+	DefaultOrphanAgentTempMaxAge = 6 * time.Hour
 )
 
 // CheckCachePruneResult summarizes a PruneCheckCache pass.
@@ -53,6 +59,40 @@ func CheckCacheMaxBytes() (int64, error) {
 		return 0, nil
 	}
 	return checks.ParseMemoryBytes(raw)
+}
+
+// CheckCacheUsedBytes returns the total regular-file bytes currently stored
+// under root (typically the runner's check-cache directory). A non-existent
+// directory reports (0, true); an empty path or non-directory reports (0, false).
+func CheckCacheUsedBytes(root string) (int64, bool) {
+	root = strings.TrimSpace(root)
+	if root == "" {
+		return 0, false
+	}
+	info, err := os.Stat(root)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, true
+		}
+		return 0, false
+	}
+	if !info.IsDir() {
+		return 0, false
+	}
+	var total int64
+	_ = filepath.WalkDir(root, func(_ string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil || d.IsDir() {
+			return nil
+		}
+		if d.Type()&fs.ModeSymlink != 0 || !d.Type().IsRegular() {
+			return nil
+		}
+		if fi, infoErr := d.Info(); infoErr == nil && fi.Size() > 0 {
+			total += fi.Size()
+		}
+		return nil
+	})
+	return total, true
 }
 
 // CheckTempDirPattern returns an os.MkdirTemp pattern stamped with the current
@@ -181,6 +221,9 @@ func isProtectedCheckCacheMetadata(root, filePath string) bool {
 		return false
 	}
 	parts := strings.Split(filepath.ToSlash(rel), "/")
+	if len(parts) == 1 && strings.HasSuffix(parts[0], ".lock") {
+		return true
+	}
 	if len(parts) != 2 {
 		return false
 	}
@@ -227,6 +270,11 @@ func removeAllWritable(root string) error {
 var pidTaggedTempPrefixes = []string{
 	"gitslice-check-",
 	"gs-check-home-",
+	"gitslice-agent-",
+	"gitslice-runner-",
+	"gitslice-image-build-",
+	"gitslice-ci-build-",
+	"gitslice-ci-context-",
 }
 
 var legacyTempPrefixes = []string{
@@ -237,11 +285,20 @@ var legacyTempPrefixes = []string{
 	"gitslice-ci-context-",
 }
 
+var longRunningLegacyTempPrefixes = []string{
+	"gitslice-agent-",
+	"gitslice-runner-",
+	"gitslice-image-build-",
+}
+
 // CleanupOrphanedTempDirs sweeps leaked runner temp workspaces and helper
-// files in tempRoot. Entries carrying a dead owner PID (gitslice-check-p<pid>-*
-// or gs-check-home-p<pid>-*) are removed immediately; legacy untagged entries
-// are removed once older than legacyMaxAge. Entries owned by the current
-// process or another live PID are never removed.
+// files in tempRoot. Entries carrying a dead owner PID (e.g.
+// gitslice-check-p<pid>-*, gitslice-agent-p<pid>-*, gitslice-runner-p<pid>-*,
+// gitslice-image-build-p<pid>-*, gs-check-home-p<pid>-*) are removed
+// immediately; legacy untagged check entries are removed once older than
+// legacyMaxAge; legacy untagged agent/runner/image-build entries are removed
+// once older than max(legacyMaxAge, DefaultOrphanAgentTempMaxAge). Entries
+// owned by the current process or another live PID are never removed.
 func CleanupOrphanedTempDirs(tempRoot string, legacyMaxAge time.Duration) int {
 	if strings.TrimSpace(tempRoot) == "" {
 		tempRoot = os.TempDir()
@@ -264,14 +321,23 @@ func CleanupOrphanedTempDirs(tempRoot string, legacyMaxAge time.Duration) int {
 			}
 			continue
 		}
-		if !matchesLegacyTempPrefix(name) {
+		var maxAge time.Duration
+		switch {
+		case matchesLegacyTempPrefix(name):
+			maxAge = legacyMaxAge
+		case matchesLongRunningLegacyTempPrefix(name):
+			maxAge = DefaultOrphanAgentTempMaxAge
+			if legacyMaxAge > maxAge {
+				maxAge = legacyMaxAge
+			}
+		default:
 			continue
 		}
 		info, err := entry.Info()
 		if err != nil {
 			continue
 		}
-		if legacyMaxAge > 0 && now.Sub(info.ModTime()) < legacyMaxAge {
+		if maxAge > 0 && now.Sub(info.ModTime()) < maxAge {
 			continue
 		}
 		if removeAllWritable(filepath.Join(tempRoot, name)) == nil {
@@ -303,6 +369,15 @@ func parseTaggedTempOwnerPID(name string) (int, bool) {
 
 func matchesLegacyTempPrefix(name string) bool {
 	for _, prefix := range legacyTempPrefixes {
+		if strings.HasPrefix(name, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchesLongRunningLegacyTempPrefix(name string) bool {
+	for _, prefix := range longRunningLegacyTempPrefixes {
 		if strings.HasPrefix(name, prefix) {
 			return true
 		}

@@ -18,6 +18,7 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
+	"gitslice.io/gitslice/cli/internal/cmd/doctor"
 	corev1 "gitslice.io/gitslice/proto/core/v1"
 )
 
@@ -148,20 +149,20 @@ func startFakeGitslice(t *testing.T, f *fakeGitslice) string {
 	return lis.Addr().String()
 }
 
-func runDoctorJSON(t *testing.T, r Runner, args ...string) (doctorOutput, error) {
+func runDoctorJSON(t *testing.T, r Runner, args ...string) (doctor.Output, error) {
 	t.Helper()
 	var stdout bytes.Buffer
 	r.Stdout = &stdout
 	r.Stderr = &bytes.Buffer{}
 	err := r.Run(context.Background(), append([]string{"doctor", "--json"}, args...))
-	var out doctorOutput
+	var out doctor.Output
 	if jsonErr := json.Unmarshal(stdout.Bytes(), &out); jsonErr != nil {
 		t.Fatalf("doctor --json output %q: %v (command error %v)", stdout.String(), jsonErr, err)
 	}
 	return out, err
 }
 
-func doctorCheckNamed(t *testing.T, out doctorOutput, name string) doctorCheck {
+func doctorCheckNamed(t *testing.T, out doctor.Output, name string) doctor.Check {
 	t.Helper()
 	for _, check := range out.Checks {
 		if check.Name == name {
@@ -169,7 +170,7 @@ func doctorCheckNamed(t *testing.T, out doctorOutput, name string) doctorCheck {
 		}
 	}
 	t.Fatalf("no %s check in %+v", name, out.Checks)
-	return doctorCheck{}
+	return doctor.Check{}
 }
 
 func TestDoctorExplainsSliceAccess(t *testing.T) {
@@ -328,9 +329,7 @@ func TestAuthErrorsSayWhatIsWrong(t *testing.T) {
 }
 
 func TestCreateSubmitWaitsForRequiredChecks(t *testing.T) {
-	old := submitRetryInterval
-	submitRetryInterval = 10 * time.Millisecond
-	t.Cleanup(func() { submitRetryInterval = old })
+	t.Cleanup(setSubmitRetryIntervalForTest(10 * time.Millisecond))
 	cfg := UserConfig{Token: fakeToken}
 	state := WorkspaceState{ActiveStackID: "stk_1", CurrentChangesetID: "cs_00112233445566778899aabbccddeeff"}
 
@@ -378,31 +377,5 @@ func TestCreateSubmitWaitsForRequiredChecks(t *testing.T) {
 		if tt.pending < 0 && f.submits != 1 {
 			t.Fatalf("a failing check was retried %d times", f.submits)
 		}
-	}
-}
-
-func TestDoctorFUSECheckSaysWhatState(t *testing.T) {
-	run := func(installed bool, probe func() (bool, error)) doctorCheck {
-		d := doctor{}
-		d.addFUSECheck(installed, probe)
-		if len(d.checks) != 1 {
-			t.Fatalf("got %d checks, want 1", len(d.checks))
-		}
-		return d.checks[0]
-	}
-	notCalled := func() (bool, error) { t.Fatal("probed without macFUSE installed"); return false, nil }
-
-	if c := run(false, notCalled); c.Status != "skip" || !strings.Contains(c.Hint, "gs init") {
-		t.Fatalf("not installed: %+v", c)
-	}
-	if c := run(true, func() (bool, error) { return false, nil }); c.Status != "ok" {
-		t.Fatalf("working: %+v", c)
-	}
-	timedOut := run(true, func() (bool, error) { return true, errors.New("timeout") })
-	if timedOut.Status != "warn" || !strings.Contains(timedOut.Summary, "not approved") || !strings.Contains(timedOut.Hint, "Privacy & Security") {
-		t.Fatalf("approval pending: %+v", timedOut)
-	}
-	if c := run(true, func() (bool, error) { return false, errors.New("mount failed") }); c.Status != "warn" || !strings.Contains(c.Summary, "mount failed") {
-		t.Fatalf("broken: %+v", c)
 	}
 }

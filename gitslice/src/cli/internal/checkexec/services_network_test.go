@@ -73,6 +73,9 @@ func TestCleanupOrphanedContainers(t *testing.T) {
 	psOutput := strings.Join([]string{
 		"gitslice-run-dead\trunning\t7000\tgitslice-net-dead",
 		"gitslice-svc-dead\trunning\t7000\tgitslice-net-dead",
+		"gitslice-agent-dead\trunning\t7000\tbridge",
+		"gitslice-agent-exited\texited\t\tbridge",
+		"gitslice-agent-live\trunning\t6000\tbridge",
 		"gitslice-run-live\trunning\t6000\tgitslice-net-live",
 		"gitslice-svc-live\trunning\t6000\tgitslice-net-live",
 		"gitslice-svc-self\trunning\t5000\tgitslice-net-self",
@@ -108,8 +111,8 @@ exit 1
 
 	rt := RuntimeInfo{Name: "docker", Path: fakeDocker}
 	removed := CleanupOrphanedContainers(context.Background(), rt)
-	if removed != 4 {
-		t.Fatalf("CleanupOrphanedContainers() = %d, want 4", removed)
+	if removed != 6 {
+		t.Fatalf("CleanupOrphanedContainers() = %d, want 6", removed)
 	}
 
 	raw, err := os.ReadFile(removedLog)
@@ -119,6 +122,8 @@ exit 1
 	got := strings.Fields(string(raw))
 	sort.Strings(got)
 	want := []string{
+		"gitslice-agent-dead",
+		"gitslice-agent-exited",
 		"gitslice-run-dead",
 		"gitslice-run-legacy-exited",
 		"gitslice-svc-dead",
@@ -126,6 +131,65 @@ exit 1
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("removed containers = %v, want %v", got, want)
+	}
+}
+
+func TestCleanupOrphanedAppleContainers(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fake runtime test requires unix")
+	}
+	origPID := currentPIDFn
+	origAlive := pidAliveFunc
+	currentPIDFn = func() int { return 5000 }
+	pidAliveFunc = func(pid int) bool { return pid == 5000 || pid == 6000 }
+	t.Cleanup(func() {
+		currentPIDFn = origPID
+		pidAliveFunc = origAlive
+	})
+
+	dir := t.TempDir()
+	removedLog := filepath.Join(dir, "removed.txt")
+	jsonFile := filepath.Join(dir, "ls.json")
+	lsJSON := `[
+		{"status":"running","configuration":{"id":"gitslice-agent-dead","labels":{"gitslice.owner_pid":"7000"}}},
+		{"status":"running","configuration":{"id":"gitslice-agent-live","labels":{"gitslice.owner_pid":"6000"}}},
+		{"status":"stopped","configuration":{"id":"gitslice-run-stopped","labels":{}}},
+		{"status":"running","configuration":{"id":"gitslice-run-untagged","labels":{}}},
+		{"status":"stopped","configuration":{"id":"user-dev-vm","labels":{"gitslice.owner_pid":"7000"}}}
+	]`
+	if err := os.WriteFile(jsonFile, []byte(lsJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fakeContainer := filepath.Join(dir, "container")
+	script := fmt.Sprintf(`#!/bin/sh
+if [ "$1" = "ls" ] && [ "$3" = "--format" ]; then
+  cat %q
+  exit 0
+fi
+if [ "$1" = "rm" ] && [ "$2" = "--force" ]; then
+  echo "$3" >> %q
+  exit 0
+fi
+exit 1
+`, jsonFile, removedLog)
+	if err := os.WriteFile(fakeContainer, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	rt := RuntimeInfo{Name: AppleContainerRuntimeName, Path: fakeContainer}
+	removed := CleanupOrphanedContainers(context.Background(), rt)
+	if removed != 2 {
+		t.Fatalf("CleanupOrphanedContainers(apple container) = %d, want 2", removed)
+	}
+	raw, err := os.ReadFile(removedLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := strings.Fields(string(raw))
+	sort.Strings(got)
+	want := []string{"gitslice-agent-dead", "gitslice-run-stopped"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("removed Apple containers = %v, want %v", got, want)
 	}
 }
 
@@ -292,8 +356,9 @@ func TestPodmanCNISharedServiceNetNS(t *testing.T) {
 	}
 
 	// End-to-end startServices with fake Podman CNI verifies zero `network create`/`rm`
-	// calls, offline anchor (--network none), peer joining container:<anchor>,
-	// hosts mapping, and reverse-order cleanup.
+	// calls, offline anchor (--network none) carrying --add-host entries for all
+	// services, peer & check containers joining container:<anchor> with zero --add-host
+	// flags (which Podman 3.x rejects on joined netns), and reverse-order cleanup.
 	dir := t.TempDir()
 	callsLog := filepath.Join(dir, "calls.log")
 	fakePodman := filepath.Join(dir, "podman")
@@ -303,6 +368,12 @@ if [ "$1" = "network" ]; then
   echo "unexpected CNI network call: $*" >&2
   exit 1
 fi
+case "$*" in
+  *"--network container:"*"--add-host"*|*"--network=container:"*"--add-host"*)
+    echo "Error: invalid config provided: cannot set extra host entries when the container is joined to another containers network namespace" >&2
+    exit 125
+    ;;
+esac
 exit 0
 `, callsLog)
 	if err := os.WriteFile(fakePodman, []byte(script), 0o755); err != nil {
@@ -322,8 +393,48 @@ exit 0
 	if !strings.HasPrefix(svc.network, "container:"+serviceNamePrefix) {
 		t.Fatalf("svc.network = %q, want container:%s...", svc.network, serviceNamePrefix)
 	}
-	if !reflect.DeepEqual(svc.hosts, []string{"postgres", "redis"}) {
-		t.Fatalf("svc.hosts = %#v, want [postgres redis]", svc.hosts)
+	if len(svc.hosts) != 0 {
+		t.Fatalf("svc.hosts = %#v, want empty (hosts live on anchor container for Podman CNI)", svc.hosts)
+	}
+	hostsFile, cleanupHosts, err := writeContainerHostsFile(svc.sharedNetHosts)
+	if err != nil {
+		t.Fatalf("writeContainerHostsFile() error = %v", err)
+	}
+	defer cleanupHosts()
+	hostsRaw, err := os.ReadFile(hostsFile)
+	if err != nil {
+		t.Fatalf("read hosts file: %v", err)
+	}
+	if !strings.Contains(string(hostsRaw), "127.0.0.1 postgres\n") || !strings.Contains(string(hostsRaw), "127.0.0.1 redis\n") {
+		t.Fatalf("hosts file = %q, want postgres and redis mapped to 127.0.0.1", string(hostsRaw))
+	}
+
+	// Verify check container args joining svc.network omit --add-host and
+	// --userns=keep-id/--user (runc rejects sysfs mount when a child userns
+	// joins a parent userns's network namespace) and bind-mount hostsFile.
+	checkArgs, err := containerRunArgs("/tmp/ws", "golang:1.24", "gitslice-chk-test", checks.CheckSpec{
+		Run:     "true",
+		Network: true,
+		Env:     map[string]string{"GITSLICE_BRIDGE_URL": "http://host.containers.internal:43210/b/x"},
+	}, containerRun{
+		user:      []string{"--userns=keep-id", "--user", "1000:1000"},
+		network:   svc.network,
+		hosts:     []string{"postgres"},
+		hostsFile: hostsFile,
+		rootless:  true,
+		podmanCNI: true,
+	})
+	if err != nil {
+		t.Fatalf("containerRunArgs() error = %v", err)
+	}
+	if containsArg(checkArgs, "--add-host") {
+		t.Fatalf("containerRunArgs() with --network=container:* must not pass --add-host: %#v", checkArgs)
+	}
+	if containsArg(checkArgs, "--userns=keep-id") || containsArg(checkArgs, "--user") {
+		t.Fatalf("containerRunArgs() with --network=container:* on Podman CNI must not pass --userns=keep-id/--user: %#v", checkArgs)
+	}
+	if !containsArgPair(checkArgs, "-v", hostsFile+":/etc/hosts:ro") {
+		t.Fatalf("containerRunArgs() missing -v %s:/etc/hosts:ro: %#v", hostsFile, checkArgs)
 	}
 	svc.stop()
 
@@ -335,11 +446,13 @@ exit 0
 	if len(lines) != 4 {
 		t.Fatalf("calls = %#v, want 4 (2 runs + 2 rms, zero network calls)", lines)
 	}
-	if !strings.Contains(lines[0], "--network none") {
-		t.Fatalf("first service call = %q, want --network none", lines[0])
+	if !strings.Contains(lines[0], "--network none") ||
+		!strings.Contains(lines[0], "--add-host postgres:127.0.0.1") ||
+		!strings.Contains(lines[0], "--add-host redis:127.0.0.1") {
+		t.Fatalf("first service call = %q, want --network none and --add-host entries", lines[0])
 	}
-	if !strings.Contains(lines[1], "--network "+svc.network) {
-		t.Fatalf("second service call = %q, want --network %s", lines[1], svc.network)
+	if !strings.Contains(lines[1], "--network "+svc.network) || strings.Contains(lines[1], "--add-host") {
+		t.Fatalf("second service call = %q, want --network %s without --add-host", lines[1], svc.network)
 	}
 	if !strings.Contains(lines[2], svc.containers[1]) || !strings.Contains(lines[3], svc.containers[0]) {
 		t.Fatalf("expected reverse-order cleanup, got %q then %q", lines[2], lines[3])

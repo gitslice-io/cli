@@ -303,3 +303,179 @@ func TestIsServiceInstalledRunningUnderServiceManagerAndFormatInstallCommand(t *
 		t.Fatalf("FormatInstallCommand = %q, want %q", got, want)
 	}
 }
+
+func TestInstallServiceAgentSandboxOptions(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", "config")
+	makeProbes := func(environ []string) ServiceProbes {
+		return ServiceProbes{
+			OSName:       "linux",
+			Executable:   func() (string, error) { return "/opt/gs", nil },
+			EvalSymlinks: func(path string) (string, error) { return path, nil },
+			LookPath:     func(string) (string, error) { return "", os.ErrNotExist },
+			Environ:      func() []string { return environ },
+			UserHome:     func() (string, error) { return home, nil },
+			Command:      func(context.Context, string, ...string) ([]byte, error) { return nil, nil },
+		}
+	}
+
+	var printed bytes.Buffer
+	opts := InstallOptions{
+		Name:                    "agent-box",
+		Account:                 "acme",
+		AgentHarnesses:          []string{"claude,codex"},
+		AgentSandbox:            "container",
+		AgentRuntime:            "container",
+		AgentImage:              "ghcr.io/acme/agent:v1",
+		AgentPassEnv:            []string{"GITHUB_TOKEN,NPM_TOKEN"},
+		AgentEgressAllow:        []string{"registry.npmjs.org,*.github.com"},
+		AgentProxy:              false,
+		AgentProxySet:           true,
+		AgentMemory:             "8g",
+		AgentCPUs:               "4",
+		AgentSkipPermissions:    true,
+		AgentSkipPermissionsSet: true,
+		Print:                   true,
+	}
+	if err := InstallService(context.Background(), makeProbes([]string{"PATH=/usr/bin", "GITSLICE_AGENT_PROXY=true", "GITSLICE_AGENT_SKIP_PERMISSIONS=false"}), home, home, opts, true, &printed); err != nil {
+		t.Fatalf("InstallService(agent sandbox) error = %v", err)
+	}
+	unit := printed.String()
+	for _, want := range []string{
+		`Environment="GITSLICE_AGENT_CONTAINER_RUNTIME=container"`,
+		`--agent-harness "claude"`,
+		`--agent-harness "codex"`,
+		`--agent-sandbox "container"`,
+		`--agent-image "ghcr.io/acme/agent:v1"`,
+		`--agent-pass-env "GITHUB_TOKEN"`,
+		`--agent-pass-env "NPM_TOKEN"`,
+		`--agent-egress-allow "registry.npmjs.org"`,
+		`--agent-egress-allow "*.github.com"`,
+		`--agent-proxy=false`,
+		`--agent-memory "8g"`,
+		`--agent-cpus "4"`,
+		`--agent-skip-permissions`,
+	} {
+		if !strings.Contains(unit, want) {
+			t.Fatalf("systemd unit missing %q:\n%s", want, unit)
+		}
+	}
+	if strings.Contains(unit, "GITSLICE_AGENT_PROXY=") {
+		t.Fatalf("explicit --agent-proxy=false should clear GITSLICE_AGENT_PROXY env:\n%s", unit)
+	}
+	if strings.Contains(unit, "GITSLICE_AGENT_SKIP_PERMISSIONS=") {
+		t.Fatalf("explicit --agent-skip-permissions should clear GITSLICE_AGENT_SKIP_PERMISSIONS env:\n%s", unit)
+	}
+
+	// Explicit --agent-runtime auto clears caller-provided GITSLICE_AGENT_CONTAINER_RUNTIME.
+	printed.Reset()
+	if err := InstallService(context.Background(), makeProbes([]string{"PATH=/usr/bin", "GITSLICE_AGENT_CONTAINER_RUNTIME=docker"}), home, home, InstallOptions{
+		Name:         "auto-agent",
+		AgentRuntime: "auto",
+		Print:        true,
+	}, true, &printed); err != nil {
+		t.Fatalf("InstallService(auto agent runtime) error = %v", err)
+	}
+	if strings.Contains(printed.String(), "GITSLICE_AGENT_CONTAINER_RUNTIME") {
+		t.Fatalf("unit should clear GITSLICE_AGENT_CONTAINER_RUNTIME when auto:\n%s", printed.String())
+	}
+
+	formatted := FormatInstallCommand(opts)
+	for _, want := range []string{
+		"--agent-harness 'claude,codex'",
+		"--agent-sandbox container",
+		"--agent-runtime container",
+		"--agent-image ghcr.io/acme/agent:v1",
+		"--agent-proxy=false",
+		"--agent-memory 8g",
+		"--agent-cpus 4",
+		"--agent-skip-permissions",
+	} {
+		if !strings.Contains(formatted, want) {
+			t.Fatalf("FormatInstallCommand missing %q: %s", want, formatted)
+		}
+	}
+}
+
+func TestRestartAndStopServiceDarwinAndLinux(t *testing.T) {
+	home := t.TempDir()
+
+	// macOS: Stop uses launchctl bootout; Restart tries kickstart -k and falls back to bootstrap.
+	var darwinCmds []string
+	kickstartFail := false
+	darwinProbes := ServiceProbes{
+		OSName: "darwin",
+		UID:    func() int { return 501 },
+		Command: func(_ context.Context, name string, args ...string) ([]byte, error) {
+			cmdLine := name + " " + strings.Join(args, " ")
+			darwinCmds = append(darwinCmds, cmdLine)
+			if kickstartFail && len(args) > 0 && args[0] == "kickstart" {
+				return []byte("Could not find service"), os.ErrNotExist
+			}
+			return nil, nil
+		},
+	}
+
+	// Not installed yet -> default Stop returns stopped=false without error.
+	if _, stopped, err := StopService(context.Background(), darwinProbes, home, "", true, &bytes.Buffer{}); err != nil || stopped {
+		t.Fatalf("StopService(uninstalled) = (%v, %v), want (false, nil)", stopped, err)
+	}
+	// Explicit missing name errors.
+	if _, _, err := StopService(context.Background(), darwinProbes, home, "mac-ci", true, &bytes.Buffer{}); err == nil {
+		t.Fatal("expected error for StopService on missing explicit name")
+	}
+
+	plistPath := ServiceFilePath("darwin", home, "mac-ci")
+	if err := os.MkdirAll(filepath.Dir(plistPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(plistPath, []byte("<plist/>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var out bytes.Buffer
+	name, stopped, err := StopService(context.Background(), darwinProbes, home, "mac-ci", false, &out)
+	if err != nil || !stopped || name != "mac-ci" {
+		t.Fatalf("StopService(darwin) = (%q, %v, %v), want (mac-ci, true, nil)", name, stopped, err)
+	}
+	if len(darwinCmds) != 1 || darwinCmds[0] != "launchctl bootout gui/501/io.gitslice.runner.mac-ci" {
+		t.Fatalf("darwin stop cmds = %v", darwinCmds)
+	}
+
+	darwinCmds = nil
+	kickstartFail = true
+	name, err = RestartService(context.Background(), darwinProbes, home, "mac-ci", false, &out)
+	if err != nil || name != "mac-ci" {
+		t.Fatalf("RestartService(darwin fallback) = (%q, %v), want (mac-ci, nil)", name, err)
+	}
+	if len(darwinCmds) != 2 || !strings.HasPrefix(darwinCmds[0], "launchctl kickstart -k ") || !strings.HasPrefix(darwinCmds[1], "launchctl bootstrap gui/501 ") {
+		t.Fatalf("darwin restart cmds = %v", darwinCmds)
+	}
+
+	// Linux: Stop and Restart call systemctl --user stop/restart.
+	var linuxCmds []string
+	linuxProbes := ServiceProbes{
+		OSName: "linux",
+		UID:    func() int { return 1000 },
+		Command: func(_ context.Context, name string, args ...string) ([]byte, error) {
+			linuxCmds = append(linuxCmds, name+" "+strings.Join(args, " "))
+			return nil, nil
+		},
+	}
+	unitPath := ServiceFilePath("linux", home, "lin-ci")
+	if err := os.MkdirAll(filepath.Dir(unitPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(unitPath, []byte("[Unit]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, stopped, err := StopService(context.Background(), linuxProbes, home, "lin-ci", true, &bytes.Buffer{}); err != nil || !stopped {
+		t.Fatalf("StopService(linux) = (%v, %v)", stopped, err)
+	}
+	if _, err := RestartService(context.Background(), linuxProbes, home, "lin-ci", true, &bytes.Buffer{}); err != nil {
+		t.Fatalf("RestartService(linux): %v", err)
+	}
+	if len(linuxCmds) != 2 || linuxCmds[0] != "systemctl --user stop gs-runner-lin-ci.service" || linuxCmds[1] != "systemctl --user restart gs-runner-lin-ci.service" {
+		t.Fatalf("linux cmds = %v", linuxCmds)
+	}
+}

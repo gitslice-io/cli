@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 
+	"gitslice.io/gitslice/cli/clibase"
+	"gitslice.io/gitslice/cli/internal/cmd/policy"
 	corev1 "gitslice.io/gitslice/proto/core/v1"
 )
 
@@ -40,21 +42,20 @@ func TestPrintFolderPolicyAndAccountCIRunners(t *testing.T) {
 		},
 	}
 
-	out := folderPolicyFromProto(resp)
+	out := policy.FromProto(resp)
 	var stdout, stderr bytes.Buffer
-	r := Runner{Stdout: &stdout, Stderr: &stderr}
-	if err := r.printFolderPolicy(out); err != nil {
-		t.Fatalf("printFolderPolicy: %v", err)
+	if err := policy.Print(&stdout, &stderr, out); err != nil {
+		t.Fatalf("policy.Print: %v", err)
 	}
 	text := stdout.String()
 	for _, want := range []string{
-		"folder: /acme/web",
-		"source: /acme/.gitslice/owners.yaml",
+		"folder: //acme/web",
+		"source: //acme/.gitslice/owners.yaml",
 		"require=1 require_human=1",
-		"lint [required, from /acme]",
+		"lint [required, from //acme]",
 		"web/build\tnpm run build",
 		"web/deploy\ton push,manual\thttp https://hooks.example.com/deploy",
-		"SHARED_KEY\t(inherited from /acme)",
+		"SHARED_KEY\t(inherited from //acme)",
 		"WEB_TOKEN\t(defined here)",
 		"1. org-ci (daemon_1)",
 	} {
@@ -96,36 +97,11 @@ func TestSecretCreateDefaultsToWorkspaceFolder(t *testing.T) {
 		t.Fatal(err)
 	}
 	rIn := Runner{Dir: sub}
-	folder, err := rIn.workspaceFolder("")
+	folder, err := clibase.WorkspaceFolder(rIn.cwd(), "")
 	if err != nil {
 		t.Fatalf("workspaceFolder inside workspace: %v", err)
 	}
 	if folder != "/acme/web" {
 		t.Fatalf("folder = %q, want /acme/web", folder)
-	}
-}
-
-func TestAutomationPromptNonInteractiveChecks(t *testing.T) {
-	def := &corev1.AutomationDefinition{
-		Id: "infra/deploy",
-		Inputs: []*corev1.AutomationInputSpec{
-			{Name: "version", Type: "string", Required: true},
-		},
-		Manual: &corev1.AutomationManualPolicy{
-			Confirm: "Deploy to prod?",
-		},
-	}
-	r := Runner{Stdin: strings.NewReader(""), Stdout: &bytes.Buffer{}, Stderr: &bytes.Buffer{}}
-	// Missing required input fails non-interactively with invalid_argument.
-	if err := r.promptMissingInputsAndConfirm(commandOptions{NonInteractive: true}, def, map[string]string{}, false); !isUserErrorCode(err, "invalid_argument") {
-		t.Fatalf("missing input err = %v, want invalid_argument", err)
-	}
-	// Missing --yes fails non-interactively with confirmation_required.
-	if err := r.promptMissingInputsAndConfirm(commandOptions{NonInteractive: true}, def, map[string]string{"version": "v1"}, false); !isUserErrorCode(err, "confirmation_required") {
-		t.Fatalf("confirm err = %v, want confirmation_required", err)
-	}
-	// Passing --yes succeeds.
-	if err := r.promptMissingInputsAndConfirm(commandOptions{NonInteractive: true}, def, map[string]string{"version": "v1"}, true); err != nil {
-		t.Fatalf("with --yes err = %v", err)
 	}
 }

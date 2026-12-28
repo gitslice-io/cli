@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	cachecmd "gitslice.io/gitslice/cli/internal/cmd/cache"
+	mountcmd "gitslice.io/gitslice/cli/internal/cmd/mount"
 	"gitslice.io/gitslice/cli/mountd"
 	clientcache "gitslice.io/gitslice/client/cache"
 	"gitslice.io/gitslice/client/lazyfs"
@@ -712,21 +714,21 @@ func TestRunMountRefusesRelocatingLiveMountAndUnrelatedMount(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	origIsMounted := isMounted
-	origForceUnmount := forceUnmount
+	origIsMounted := mountcmd.IsMounted
+	origForceUnmount := mountcmd.ForceUnmount
 	t.Cleanup(func() {
-		isMounted = origIsMounted
-		forceUnmount = origForceUnmount
+		mountcmd.IsMounted = origIsMounted
+		mountcmd.ForceUnmount = origForceUnmount
 	})
 
 	var forceUnmountCalls []string
-	forceUnmount = func(dir string) error {
+	mountcmd.ForceUnmount = func(dir string) error {
 		forceUnmountCalls = append(forceUnmountCalls, dir)
 		return nil
 	}
 
 	// 1. Live mount at oldDir: --workspace <id> newDir must refuse and leave mount.json untouched!
-	isMounted = func(dir string) bool { return dir == oldDir }
+	mountcmd.IsMounted = func(dir string) bool { return dir == oldDir }
 	err := r.runMount(context.Background(), commandOptions{}, "", newDir, id, false, false, nil, nil, "")
 	if !isUserErrorCode(err, "already_mounted") {
 		t.Fatalf("relocating live mount err = %v, want already_mounted", err)
@@ -741,7 +743,7 @@ func TestRunMountRefusesRelocatingLiveMountAndUnrelatedMount(t *testing.T) {
 
 	// 2. Unrelated mount at newDir (oldDir not mounted): must refuse with already_mounted,
 	// NOT call forceUnmount(newDir), and leave mount.json untouched!
-	isMounted = func(dir string) bool { return dir == newDir }
+	mountcmd.IsMounted = func(dir string) bool { return dir == newDir }
 	err = r.runMount(context.Background(), commandOptions{}, "", newDir, id, false, false, nil, nil, "")
 	if !isUserErrorCode(err, "already_mounted") {
 		t.Fatalf("mounting over unrelated mount err = %v, want already_mounted", err)
@@ -809,7 +811,7 @@ func TestCachePinsProtectsActiveEntryRefsInLocalIndex(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	pins := r.cachePins()
+	pins := cachecmd.CachePins(r.asApp(), r.cacheDeps())
 	if !pins[pinnedObj.ContentHash] {
 		t.Fatalf("cachePins missing active entryRef hash %s (pins=%v)", pinnedObj.ContentHash, pins)
 	}
@@ -817,7 +819,7 @@ func TestCachePinsProtectsActiveEntryRefsInLocalIndex(t *testing.T) {
 		t.Fatalf("cachePins unexpectedly pinned %s", evictObj.ContentHash)
 	}
 	// Prune down to 1 byte: pinnedObj must survive, evictObj must be removed.
-	if _, _, err := r.pruneObjectCache(1, false); err != nil {
+	if _, _, err := cachecmd.PruneObjectCache(r.asApp(), r.cacheDeps(), 1, false); err != nil {
 		t.Fatalf("pruneObjectCache: %v", err)
 	}
 	if !cache.Exists(pinnedObj.ContentHash) {

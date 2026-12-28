@@ -3,15 +3,50 @@ package cli
 import (
 	"context"
 	"fmt"
-	"gitslice.io/gitslice/cli/clibase"
 	"io"
 	"os"
+	"path/filepath"
+	"time"
 
 	"github.com/spf13/cobra"
-	"gitslice.io/gitslice/cli/cmd/account"
-	"gitslice.io/gitslice/cli/cmd/configcmd"
-	"gitslice.io/gitslice/cli/cmd/feedback"
-	"gitslice.io/gitslice/cli/cmd/secret"
+	"gitslice.io/gitslice/cli/clibase"
+	"gitslice.io/gitslice/cli/internal/cmd/account"
+	"gitslice.io/gitslice/cli/internal/cmd/agent"
+	"gitslice.io/gitslice/cli/internal/cmd/alias"
+	"gitslice.io/gitslice/cli/internal/cmd/auth"
+	"gitslice.io/gitslice/cli/internal/cmd/auto"
+	"gitslice.io/gitslice/cli/internal/cmd/blame"
+	"gitslice.io/gitslice/cli/internal/cmd/browse"
+	"gitslice.io/gitslice/cli/internal/cmd/cache"
+	"gitslice.io/gitslice/cli/internal/cmd/changeset"
+	"gitslice.io/gitslice/cli/internal/cmd/claims"
+	codeintelcmd "gitslice.io/gitslice/cli/internal/cmd/codeintel"
+	"gitslice.io/gitslice/cli/internal/cmd/configcmd"
+	"gitslice.io/gitslice/cli/internal/cmd/contextcmd"
+	"gitslice.io/gitslice/cli/internal/cmd/doctor"
+	"gitslice.io/gitslice/cli/internal/cmd/feedback"
+	fscmd "gitslice.io/gitslice/cli/internal/cmd/fs"
+	"gitslice.io/gitslice/cli/internal/cmd/group"
+	"gitslice.io/gitslice/cli/internal/cmd/history"
+	hookscmd "gitslice.io/gitslice/cli/internal/cmd/hooks"
+	"gitslice.io/gitslice/cli/internal/cmd/importcmd"
+	"gitslice.io/gitslice/cli/internal/cmd/issue"
+	"gitslice.io/gitslice/cli/internal/cmd/mcp"
+	mountcmd "gitslice.io/gitslice/cli/internal/cmd/mount"
+	"gitslice.io/gitslice/cli/internal/cmd/policy"
+	"gitslice.io/gitslice/cli/internal/cmd/rpc"
+	"gitslice.io/gitslice/cli/internal/cmd/runner"
+	"gitslice.io/gitslice/cli/internal/cmd/schema"
+	"gitslice.io/gitslice/cli/internal/cmd/search"
+	"gitslice.io/gitslice/cli/internal/cmd/secret"
+	"gitslice.io/gitslice/cli/internal/cmd/shell"
+	"gitslice.io/gitslice/cli/internal/cmd/skill"
+	"gitslice.io/gitslice/cli/internal/cmd/slice"
+	stackcmd "gitslice.io/gitslice/cli/internal/cmd/stack"
+	"gitslice.io/gitslice/cli/internal/cmd/tag"
+	"gitslice.io/gitslice/cli/internal/cmd/upgrade"
+	workspacecmd "gitslice.io/gitslice/cli/internal/cmd/workspace"
+	"gitslice.io/gitslice/cli/internal/friction"
 	"gitslice.io/gitslice/cli/internal/runnerd"
 	"google.golang.org/grpc"
 )
@@ -40,7 +75,7 @@ type Runner struct {
 	RunnerDoctorProbes     *runnerd.DoctorProbes
 	RunnerService          *runnerd.ServiceProbes
 	RunnerContainerInstall *runnerd.ContainerInstallProbes
-	changesetWait          *changesetWaitConfig
+	changesetWait          *changeset.WaitConfig
 	// excludePatterns filters workspace paths out of snapshotEditsFromSourceWithStats
 	// when --exclude is passed to create/modify commands.
 	excludePatterns []string
@@ -66,7 +101,12 @@ func Main(args []string, stdout, stderr io.Writer) int {
 }
 
 func (r Runner) Run(ctx context.Context, args []string) error {
+	if r.Getenv(cache.AutoPruneChildEnv) == "1" {
+		cache.RunAutoPrune(r.asApp(), r.cacheDeps())
+		return nil
+	}
 	ctx = withInsecure(ctx, r.Insecure)
+	ctx, serverNotice := withDeprecationNoticeSink(ctx)
 	args, dir, err := extractDirectoryFlag(args, r.cwd())
 	if err != nil {
 		return err
@@ -74,7 +114,7 @@ func (r Runner) Run(ctx context.Context, args []string) error {
 	if dir != "" {
 		r.Dir = dir
 	}
-	expanded, err := r.expandAliasArgs(args)
+	expanded, err := alias.ExpandArgs(r.asApp(), args)
 	if err != nil {
 		return r.enhanceCommandError(err)
 	}
@@ -85,10 +125,60 @@ func (r Runner) Run(ctx context.Context, args []string) error {
 	update := r.startUpdateCheck(ctx, expanded)
 	err = root.ExecuteContext(ctx)
 	err = enhanceFlagError(root, expanded, err)
+	err = enhanceUnknownCommandError(root, expanded, err)
 	err = r.enhanceCommandError(err)
+	r.handleSessionFriction(expanded, err)
+	serverNotice.finish(r, expanded)
 	update.finish(r)
-	r.maybePruneObjectCache()
+	cache.SpawnAutoPrune(r.asApp())
 	return err
+}
+
+func (r Runner) handleSessionFriction(args []string, runErr error) {
+	if friction.IsSuppressed(r.Getenv(friction.SuppressEnvVar)) {
+		return
+	}
+	app := r.asApp()
+	cfgPath := app.UserConfigPath()
+	if cfgPath == "" {
+		return
+	}
+	configDir := filepath.Dir(cfgPath)
+	wsLabel := ""
+	if ws, err := app.ReadWorkspaceConfig(); err == nil && ws.Account != "" {
+		wsLabel = ws.Account + "/" + ws.Slice
+	}
+	wsKey := friction.WorkspaceKey(wsLabel, r.cwd())
+	now := time.Now()
+	if runErr != nil {
+		classified := classifyError(runErr)
+		_ = friction.RecordError(configDir, wsKey, args, classified.Error.Code, classified.Error.Message, now)
+		return
+	}
+	_ = friction.RecordSuccess(configDir, wsKey, args, now)
+	if !friction.IsMilestoneCommand(args) || clibase.WantsJSON(args) || hasQuietArg(args) {
+		return
+	}
+	cfg, _ := app.ReadPartialUserConfig()
+	mode := friction.EffectiveMode(r.Getenv("GITSLICE_FEEDBACK_PROMPT"), cfg.FeedbackPrompt)
+	if mode == friction.ModeOff {
+		return
+	}
+	entries, ok := friction.PendingSessionFriction(configDir, wsKey, friction.DefaultWindow, friction.DefaultCooldown, now)
+	if !ok {
+		return
+	}
+	_ = friction.MarkPrompted(configDir, wsKey, now)
+	fmt.Fprintln(r.stderr(), friction.FormatNudge(entries, mode))
+}
+
+func hasQuietArg(args []string) bool {
+	for _, a := range args {
+		if a == "--quiet" || a == "-q" {
+			return true
+		}
+	}
+	return false
 }
 
 func (r Runner) rootCommand() *cobra.Command {
@@ -98,7 +188,7 @@ func (r Runner) rootCommand() *cobra.Command {
 	root := &cobra.Command{
 		Use:           "gs",
 		Short:         "Gitslice native CLI",
-		Example:       "  gs auth signup --username nico\n  gs shell\n  gs fs upload ./notes /nico/notes --recursive\n  gs init nico/home\n  gs status\n  gs create --message \"update notes\"\n  gs diff\n  gs submit",
+		Example:       "  gs auth signup --username nico\n  gs shell\n  gs fs upload ./notes //nico/notes --recursive\n  gs init nico/home\n  gs status\n  gs push --message \"update notes\"\n  gs diff\n  gs land",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -167,56 +257,70 @@ func (r Runner) rootCommand() *cobra.Command {
 		}
 	}
 	app := r.asApp()
+	importDeps := r.importDeps()
 	addGroup(groupQuickFS,
-		r.fsCommand(opts),
-		r.shellCommand(opts),
-		r.browseCommand(opts),
-		r.importCommand(opts),
-		r.migrateCommand(opts),
+		fscmd.NewCommand(app, opts, r.fsDeps()),
+		shell.NewCommand(app, opts, r.shellDeps()),
+		browse.NewCommand(app, opts, browse.Deps{AuthContext: authContext}),
+		importcmd.NewImportCommand(app, opts, importDeps),
+		importcmd.NewMigrateCommand(app, opts, importDeps),
 	)
-	addGroup(groupWorkspace, r.workspaceCommands(opts)...)
-	addGroup(groupWorkspace, r.mountCommands(opts)...)
-	addGroup(groupWorkspace, r.statusCommands(opts)...)
-	addGroup(groupWorkspace, r.historyCommands(opts)...)
-	addGroup(groupWorkspace, r.blameCommand(opts))
-	addGroup(groupWorkspace, r.searchCommand(opts))
-	addGroup(groupWorkspace, r.hooksCommand(opts))
-	addGroup(groupChangesets, r.stackCommands(opts)...)
+	addGroup(groupWorkspace, workspacecmd.NewCommands(app, opts, r.workspaceDeps())...)
+	addGroup(groupWorkspace, mountcmd.NewCommands(app, opts, r.mountDeps())...)
+	addGroup(groupWorkspace, cache.NewCommand(app, opts, r.cacheDeps()))
+	addGroup(groupWorkspace,
+		workspacecmd.NewStatusCommand(app, opts, r.workspaceDeps()),
+		contextcmd.NewCommand(app, opts, r.contextDeps()),
+	)
+	addGroup(groupWorkspace, history.NewCommands(app, opts, r.historyDeps())...)
+	addGroup(groupWorkspace, auto.NewCICommand(app, opts, r.autoDeps()))
+	addGroup(groupWorkspace, blame.NewCommand(app, opts))
+	addGroup(groupWorkspace, search.NewCommand(app, opts))
+	addGroup(groupWorkspace, codeintelcmd.NewCommand(app, opts))
+	addGroup(groupWorkspace, hookscmd.NewCommand(app, opts, r.hooksDeps()))
+	addGroup(groupChangesets, changeset.NewTopLevelCommands(app, opts, r.changesetDeps())...)
+	addGroup(groupChangesets, stackcmd.NewCommands(app, opts, r.stackDeps())...)
 	addGroup(groupChangesets,
-		r.changesetCommand(opts),
-		r.intentCommand(opts),
-		r.tagCommand(opts),
+		changeset.NewCSCommand(app, opts, r.changesetDeps()),
+		tag.NewCommand(app, opts),
+		issue.NewCommand(app, opts),
 	)
+	authDeps := r.authDeps()
+	doctorDeps := r.doctorDeps()
 	addGroup(groupAdmin,
-		r.authCommand(opts),
-		r.onboardCommand(opts),
+		auth.NewAuthCommand(app, opts, authDeps),
+		auth.NewOnboardCommand(app, opts, authDeps),
 		account.NewCommand(app, opts),
-		r.groupCommand(opts),
-		r.claimsCommand(opts),
-		r.sliceCommand(opts),
-		r.policyCommand(opts),
+		group.NewCommand(app, opts),
+		claims.NewCommand(app, opts),
+		slice.NewCommand(app, opts, r.sliceDeps(app, opts)),
+		policy.NewCommand(app, opts),
 		secret.NewCommand(app, opts),
-		r.automationCommand(opts),
-		r.runnerCommand(opts),
-		r.agentCommand(opts),
-		r.mcpCommand(opts),
+		auto.NewCommand(app, opts, r.autoDeps()),
+		runner.NewCommand(app, opts, r.runnerDeps()),
+		agent.NewCommand(app, opts),
+		mcp.NewCommand(app, opts, r.mcpDeps()),
 	)
 	addGroup(groupUtility,
 		configcmd.NewCommand(app, opts),
-		r.aliasCommand(opts),
-		r.validateCommand(opts),
-		r.doctorCommand(opts),
-		r.schemaCommand(opts),
-		r.rpcCommand(opts),
-		r.skillCommand(opts),
+		alias.NewCommand(app, opts),
+		doctor.NewValidateCommand(app, opts, doctorDeps),
+		doctor.NewDoctorCommand(app, opts, doctorDeps),
+		schema.NewCommand(app, opts, r.schemaDeps()),
+		rpc.NewCommand(app, opts, rpc.Deps{DefaultServerAddr: defaultServerAddr, AuthContext: authContext}),
+		skill.NewCommand(app, opts),
 		feedback.NewCommand(app, opts),
-		r.upgradeCommand(opts),
-		r.versionCommand(opts),
+		upgrade.NewUpgradeCommand(app, opts, r.upgradeDeps()),
+		upgrade.NewVersionCommand(app, opts, upgrade.VersionDeps{
+			Info:               cliVersionInfo,
+			LatestKnownRelease: r.latestKnownRelease,
+			UpgradeHint:        upgrade.UpgradeHint,
+		}),
 	)
 	root.InitDefaultHelpCmd()
 	root.InitDefaultCompletionCmd()
 	if comp, _, err := root.Find([]string{"completion"}); err == nil && comp != nil && comp != root {
-		clibase.WithSchemaCollapsed(comp, "gs completion <shell>", "print a shell completion script (bash, zsh, fish, powershell); changeset and slice arguments complete from the server")
+		clibase.WithSchemaCollapsed(comp, "gs completion <shell>", "print a shell completion script (bash, zsh, fish, powershell); changeset, slice, and automation arguments complete from the server")
 	}
 	r.attachCompletions(root)
 	return root

@@ -199,3 +199,71 @@ func TestRootlessCgroupControllersUseProcessCgroup(t *testing.T) {
 		t.Fatalf("rootful MissingRootlessCgroupControllers() = %#v, want empty", got)
 	}
 }
+
+func TestContainerRunArgsAddsHostGatewayForBridgeURL(t *testing.T) {
+	t.Setenv("GITSLICE_RUNNER_HOST_NETWORK", "")
+
+	// Networked container with host.docker.internal bridge URL gets host-gateway.
+	args, err := containerRunArgs("/tmp/ws", "busybox", testContainerName, checks.CheckSpec{
+		Run:     "true",
+		Network: true,
+		Env:     map[string]string{"GITSLICE_BRIDGE_URL": "http://host.docker.internal:43210/b/abc"},
+	}, containerRun{})
+	if err != nil {
+		t.Fatalf("containerRunArgs(networked bridge) error = %v", err)
+	}
+	if !containsArgPair(args, "--add-host", "host.docker.internal:host-gateway") {
+		t.Fatalf("expected --add-host host.docker.internal:host-gateway in %#v", args)
+	}
+
+	// Offline container (--network=none) must NOT get host-gateway.
+	offlineArgs, err := containerRunArgs("/tmp/ws", "busybox", testContainerName, checks.CheckSpec{
+		Run:     "true",
+		Network: false,
+		Env:     map[string]string{"GITSLICE_BRIDGE_URL": "http://host.docker.internal:43210/b/abc"},
+	}, containerRun{})
+	if err != nil {
+		t.Fatalf("containerRunArgs(offline) error = %v", err)
+	}
+	if containsArgPair(offlineArgs, "--add-host", "host.docker.internal:host-gateway") {
+		t.Fatalf("offline container must not receive host-gateway: %#v", offlineArgs)
+	}
+
+	// Legacy rootless Podman 3.x (PodmanCNI=true) must NOT receive Docker's
+	// "host-gateway" keyword (rejected by Podman < 4.1); instead it enables
+	// slirp4netns host-loopback access and maps host.containers.internal to 10.0.2.2.
+	podman3Args, err := containerRunArgs("/tmp/ws", "busybox", testContainerName, checks.CheckSpec{
+		Run:     "true",
+		Network: true,
+		Env:     map[string]string{"GITSLICE_BRIDGE_URL": "http://host.containers.internal:43210/b/abc"},
+	}, containerRun{rootless: true, podmanCNI: true})
+	if err != nil {
+		t.Fatalf("containerRunArgs(podman 3.x bridge) error = %v", err)
+	}
+	if containsArgPair(podman3Args, "--add-host", "host.containers.internal:host-gateway") ||
+		containsArgPair(podman3Args, "--add-host", "host.docker.internal:host-gateway") {
+		t.Fatalf("podman 3.x must not receive unsupported host-gateway keyword: %#v", podman3Args)
+	}
+	if !containsArg(podman3Args, "--network=slirp4netns:allow_host_loopback=true") {
+		t.Fatalf("expected --network=slirp4netns:allow_host_loopback=true in %#v", podman3Args)
+	}
+	if !containsArgPair(podman3Args, "--add-host", "host.containers.internal:10.0.2.2") {
+		t.Fatalf("expected --add-host host.containers.internal:10.0.2.2 in %#v", podman3Args)
+	}
+
+	// Modern Podman (PodmanCNI=false) natively injects host.containers.internal
+	// and must not receive Docker's host-gateway or slirp4netns override.
+	podman4Args, err := containerRunArgs("/tmp/ws", "busybox", testContainerName, checks.CheckSpec{
+		Run:     "true",
+		Network: true,
+		Env:     map[string]string{"GITSLICE_BRIDGE_URL": "http://host.containers.internal:43210/b/abc"},
+	}, containerRun{rootless: true, podmanCNI: false})
+	if err != nil {
+		t.Fatalf("containerRunArgs(podman 4+ bridge) error = %v", err)
+	}
+	if containsArgPair(podman4Args, "--add-host", "host.containers.internal:host-gateway") ||
+		containsArgPair(podman4Args, "--add-host", "host.containers.internal:10.0.2.2") ||
+		containsArg(podman4Args, "--network=slirp4netns:allow_host_loopback=true") {
+		t.Fatalf("podman 4+ should rely on native host.containers.internal: %#v", podman4Args)
+	}
+}

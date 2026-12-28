@@ -3,13 +3,21 @@ package cli
 import (
 	"context"
 	"fmt"
-	"gitslice.io/gitslice/cli/clibase"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"time"
 
+	"gitslice.io/gitslice/cli/clibase"
+	"gitslice.io/gitslice/cli/internal/cmd/alias"
+	"gitslice.io/gitslice/cli/internal/cmd/skill"
+	"gitslice.io/gitslice/cli/internal/cmd/upgrade"
 	"gitslice.io/gitslice/cli/internal/selfupdate"
+	"gitslice.io/gitslice/contracts/clientversion"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/metadata"
 )
 
 // Once a day, a command also looks up the latest gs release, and when it is
@@ -62,7 +70,7 @@ func (r Runner) startUpdateCheck(ctx context.Context, args []string) *updateChec
 	wantRelease := updateNoticeWanted(args, current) && time.Since(state.CheckedAt) >= updateCheckInterval
 	wantSkill := skillAutoUpdateWanted(args) &&
 		time.Since(state.SkillCheckedAt) >= updateCheckInterval &&
-		len(r.installedUserSkillFiles()) > 0
+		len(skill.InstalledUserFiles(r.homeDir())) > 0
 	if !wantRelease && !wantSkill {
 		return nil
 	}
@@ -81,7 +89,7 @@ func (r Runner) startUpdateCheck(ctx context.Context, args []string) *updateChec
 			state.Latest = latest
 		}
 		if wantSkill {
-			_, newETag, ok := r.refreshInstalledSkills(bgCtx, defaultWebURL(), state.SkillETag, updateCheckTimeout)
+			_, newETag, ok := skill.RefreshInstalled(r.homeDir(), bgCtx, defaultWebURL(), state.SkillETag, updateCheckTimeout)
 			// Record even failed attempts so an offline machine tries once a
 			// day rather than on every command.
 			state.SkillCheckedAt = time.Now().UTC()
@@ -170,32 +178,6 @@ func updateCheckDisabled() bool {
 	return v != "" && v != "0"
 }
 
-// homebrewMoveHint is how a gs that Homebrew installed gets newer releases:
-// the tap stopped at v0.4.27 when releases moved off GitHub.
-const homebrewMoveHint = "Homebrew no longer gets gs releases: run brew uninstall gitslice, then curl -fsSL https://gitslice.io/install.sh | sh"
-
-// upgradeHint is how to install a newer gs: gs upgrade, or moving off
-// Homebrew when Homebrew installed this one.
-func upgradeHint() string {
-	if homebrewInstalled() {
-		return "brew uninstall gitslice, then curl -fsSL https://gitslice.io/install.sh | sh (Homebrew no longer gets gs releases)"
-	}
-	return "gs upgrade"
-}
-
-// homebrewInstalled reports whether this gs lives in a Homebrew Cellar, which
-// Homebrew upgrades and gs upgrade must not overwrite.
-func homebrewInstalled() bool {
-	exe, err := os.Executable()
-	if err != nil {
-		return false
-	}
-	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
-		exe = resolved
-	}
-	return strings.Contains(filepath.ToSlash(exe), "/Cellar/gitslice/")
-}
-
 // finish waits briefly for the background check and prints the release notice
 // if a newer gs binary is available.
 func (c *updateCheck) finish(r Runner) {
@@ -211,14 +193,14 @@ func (c *updateCheck) finish(r Runner) {
 	if !c.wantRelease || latest == "" || !selfupdate.NewerVersion(latest, c.current) {
 		return
 	}
-	fmt.Fprintf(r.stderr(), "\ngs %s is available (this is %s). Run %s to install it.\n", latest, c.current, upgradeHint())
+	fmt.Fprintf(r.stderr(), "\ngs %s is available (this is %s). Run %s to install it.\n", latest, c.current, upgrade.UpgradeHint())
 }
 
 func skillAutoUpdateWanted(args []string) bool {
 	if updateCheckDisabled() {
 		return false
 	}
-	if i := aliasExpansionIndex(args); i >= 0 {
+	if i := alias.ExpansionIndex(args); i >= 0 {
 		switch args[i] {
 		case "skill", "upgrade", "completion", "__complete", "__completeNoDesc", "help", "schema":
 			return false
@@ -242,11 +224,112 @@ func updateNoticeWanted(args []string, current string) bool {
 			return false
 		}
 	}
-	if i := aliasExpansionIndex(args); i >= 0 {
+	if i := alias.ExpansionIndex(args); i >= 0 {
 		switch args[i] {
 		// upgrade and doctor report versions themselves; the rest print
 		// machine-read output or are not commands.
 		case "upgrade", "doctor", "version", "completion", "__complete", "__completeNoDesc", "help", "schema":
+			return false
+		}
+	}
+	return true
+}
+
+func cliUserAgent(kind string) string {
+	return clientversion.FormatUserAgent(kind, cliVersionInfo().Version, runtime.GOOS, runtime.GOARCH)
+}
+
+type deprecationNoticeKey struct{}
+
+// deprecationNoticeSink captures the first server-sent CLI deprecation warning
+// header observed during a CLI command so it can be printed once on stderr.
+type deprecationNoticeSink struct {
+	mu     sync.Mutex
+	notice string
+}
+
+func (s *deprecationNoticeSink) Record(msg string) {
+	if s == nil {
+		return
+	}
+	msg = strings.TrimSpace(msg)
+	if msg == "" {
+		return
+	}
+	s.mu.Lock()
+	if s.notice == "" {
+		s.notice = msg
+	}
+	s.mu.Unlock()
+}
+
+func (s *deprecationNoticeSink) Message() string {
+	if s == nil {
+		return ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.notice
+}
+
+func withDeprecationNoticeSink(ctx context.Context) (context.Context, *deprecationNoticeSink) {
+	sink := &deprecationNoticeSink{}
+	return context.WithValue(ctx, deprecationNoticeKey{}, sink), sink
+}
+
+func deprecationNoticeSinkFromContext(ctx context.Context) *deprecationNoticeSink {
+	if ctx == nil {
+		return nil
+	}
+	sink, _ := ctx.Value(deprecationNoticeKey{}).(*deprecationNoticeSink)
+	return sink
+}
+
+// deprecationNoticeUnaryInterceptor inspects server response headers for
+// x-gs-deprecation-notice and records it on the command's sink.
+func deprecationNoticeUnaryInterceptor(
+	ctx context.Context,
+	method string,
+	req, reply any,
+	cc *grpc.ClientConn,
+	invoker grpc.UnaryInvoker,
+	opts ...grpc.CallOption,
+) error {
+	sink := deprecationNoticeSinkFromContext(ctx)
+	if sink == nil {
+		return invoker(ctx, method, req, reply, cc, opts...)
+	}
+	var hdr metadata.MD
+	callOpts := make([]grpc.CallOption, 0, len(opts)+1)
+	callOpts = append(callOpts, opts...)
+	callOpts = append(callOpts, grpc.Header(&hdr))
+	err := invoker(ctx, method, req, reply, cc, callOpts...)
+	if vals := hdr.Get(clientversion.HeaderDeprecationNotice); len(vals) > 0 {
+		sink.Record(vals[0])
+	}
+	return err
+}
+
+func (s *deprecationNoticeSink) finish(r Runner, args []string) {
+	notice := s.Message()
+	if notice == "" || !serverDeprecationNoticeWanted(args) {
+		return
+	}
+	fmt.Fprintf(r.stderr(), "\nwarning: %s\n", notice)
+}
+
+func serverDeprecationNoticeWanted(args []string) bool {
+	if clibase.WantsJSON(args) {
+		return false
+	}
+	for _, arg := range args {
+		if arg == "--quiet" {
+			return false
+		}
+	}
+	if i := alias.ExpansionIndex(args); i >= 0 {
+		switch args[i] {
+		case "completion", "__complete", "__completeNoDesc", "schema":
 			return false
 		}
 	}

@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	mountcmd "gitslice.io/gitslice/cli/internal/cmd/mount"
 	"gitslice.io/gitslice/client/lazyfs"
 	corev1 "gitslice.io/gitslice/proto/core/v1"
 )
@@ -20,22 +21,22 @@ func TestCreateMountRecordBuildsManifestInMemoryAndWritesCompactSnapshot(t *test
 	// Stub writeManifest so that if createMountRecord tried to reload the
 	// manifest back from disk via loadMountManifest, it would fail immediately.
 	var writeCalled atomic.Int32
-	prevWriteManifest := writeManifest
-	writeManifest = func(path string, entries []lazyfs.BaseEntry) error {
+	prevWriteManifest := mountcmd.WriteManifest
+	mountcmd.WriteManifest = func(path string, entries []lazyfs.BaseEntry) error {
 		writeCalled.Add(1)
 		return os.WriteFile(path, []byte("SENTINEL_NOT_JSONL_MUST_NOT_BE_RELOADED\n"), 0o600)
 	}
-	t.Cleanup(func() { writeManifest = prevWriteManifest })
+	t.Cleanup(func() { mountcmd.WriteManifest = prevWriteManifest })
 
 	checkout := &receivedCheckout{
-		slice: &corev1.Slice{
+		Slice: &corev1.Slice{
 			Id:             "slice-lazy-1",
 			Ref:            &corev1.SliceRef{Account: "acme", Slice: "app"},
 			DefinitionHash: "def-1",
 			Definition:     &corev1.SliceDefinition{IncludedPaths: []string{"/acme/app"}},
 		},
-		commitID: "sha256:abcdef0123456789",
-		entries: []*corev1.TreeEntry{
+		CommitID: "sha256:abcdef0123456789",
+		Entries: []*corev1.TreeEntry{
 			{Path: "/acme/app", Kind: corev1.EntryKind_ENTRY_KIND_DIRECTORY, Mode: 0o040000},
 			{Path: "/acme/app/main.go", Kind: corev1.EntryKind_ENTRY_KIND_FILE, Mode: 0o100644, Size: 42, ContentHash: "sha256:111"},
 			{Path: "/acme/app/run.sh", Kind: corev1.EntryKind_ENTRY_KIND_FILE, Mode: 0o100755, Size: 12, ContentHash: "sha256:222"},
@@ -95,8 +96,8 @@ func TestCreateMountRecordBuildsManifestInMemoryAndWritesCompactSnapshot(t *test
 	if err != nil {
 		t.Fatalf("readBaseSnapshot: %v", err)
 	}
-	if snap.CommitID != checkout.commitID {
-		t.Fatalf("snap.CommitID = %q, want %q", snap.CommitID, checkout.commitID)
+	if snap.CommitID != checkout.CommitID {
+		t.Fatalf("snap.CommitID = %q, want %q", snap.CommitID, checkout.CommitID)
 	}
 	if len(snap.Files) != 2 {
 		t.Fatalf("len(snap.Files) = %d, want 2", len(snap.Files))
@@ -132,14 +133,14 @@ func TestRunMountDoesNotCallIsMountedTwiceForSameDir(t *testing.T) {
 	}
 
 	var calls atomic.Int32
-	prevIsMounted := isMounted
-	isMounted = func(p string) bool {
+	prevIsMounted := mountcmd.IsMounted
+	mountcmd.IsMounted = func(p string) bool {
 		if p == dir {
 			calls.Add(1)
 		}
 		return true
 	}
-	t.Cleanup(func() { isMounted = prevIsMounted })
+	t.Cleanup(func() { mountcmd.IsMounted = prevIsMounted })
 
 	// foreground=true with mounted=true returns already_mounted right after the
 	// mounted check, exercising both the line-32 and line-51 checks in runMount.
